@@ -39,6 +39,9 @@ public:
 
     uint64_t commands() const { return fCommands; }
     uint64_t failures() const { return fFailures; }
+    // round-trip time per command kind (0 flush, 1 set scanout, 2 other): count, total and longest, in ns
+    struct Timing { uint64_t n, totalNs, maxNs; };
+    Timing timing(unsigned kind) const { return kind < 3 ? fTiming[kind] : Timing{}; }
 
 private:
     IOPCIDevice *fPci = nullptr;
@@ -56,6 +59,7 @@ private:
     IOLock *fLock = nullptr;
     bool fReady = false, fBlob = false, fEdid = false;
     uint64_t fCommands = 0, fFailures = 0;
+    Timing fTiming[3] = {};
 
     volatile uint8_t *mapCap(uint8_t bar, uint32_t offset, uint32_t length);
     bool setupQueue();

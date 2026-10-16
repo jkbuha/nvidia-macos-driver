@@ -2,6 +2,7 @@
 // virtqueues, 5.7 GPU device).
 
 #include "nmx_virtio_gpu.h"
+#include <mach/mach_time.h>
 #include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
 
@@ -185,6 +186,7 @@ uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint
     *fNotify = 0;
     volatile uint16_t *used = (volatile uint16_t *)(fRingKva + kOffUsed);     // flags, idx, ring[]
     uint32_t type = 0;
+    const uint64_t t0 = mach_absolute_time();
     // up to 1 s: the host's GL display can take a frame or two to take a new scanout
     for (int i = 0; i < 100000; i++) {
         mb();
@@ -197,6 +199,12 @@ uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint
         IODelay(10);
     }
     fCommands++;
+    {
+        const uint32_t ct = ((const GpuHdr *)fCmdKva)->type;
+        Timing &tm = fTiming[ct == kCmdResourceFlush ? 0 : ct == kCmdSetScanoutBlob ? 1 : 2];
+        uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        tm.n++; tm.totalNs += ns; if (ns > tm.maxNs) tm.maxNs = ns;
+    }
     if (!type) {
         fFailures++;
         // the device still owns descriptors 0 and 1: no further command is safe
