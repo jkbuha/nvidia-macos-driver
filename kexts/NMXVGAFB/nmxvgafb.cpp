@@ -16,6 +16,7 @@
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include "../NMIntelFB/nvrm_vram_abi.h"
+#include "nmx_virtio_gpu.h"
 
 // IOLog and kprintf both: a hang during start leaves only the serial console
 #define VFBLOG(fmt, ...) do { IOLog("NMXVGAFB: " fmt "\n", ##__VA_ARGS__); kprintf("NMXVGAFB: " fmt "\n", ##__VA_ARGS__); } while (0)
@@ -37,6 +38,13 @@ class NMXVGAFB : public IOFramebuffer {
     volatile bool fStopping = false;
     IOPhysicalAddress fBase = 0;
     uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
+    // virtio-gpu (virtio-vga with blob=true): the scan-out is a guest-RAM blob the host shows without a copy, flushed
+    // every VBL; without it (or when it fails) the scan-out stays the VGA BAR the firmware lit
+    NMXVirtioGPU fVirtio;
+    IOBufferMemoryDescriptor *fScanBuf = nullptr;
+    static constexpr uint32_t kScanResource = 1;
+    bool fVirtioOn = false;
+    bool startVirtio(IOPCIDevice *pci, IOPhysicalAddress vgaBase);
     static constexpr uint64_t kFrameNs = 16666667ull;
     // CEA-like timing for the one mode, so WindowServer sees 60 Hz (it showed 0.00 Hz without timing information)
     uint32_t fHT = 0, fVT = 0;
@@ -64,6 +72,11 @@ class NMXVGAFB : public IOFramebuffer {
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         NMXVGAFB *me = (NMXVGAFB *)p0;
         if (me->fStopping) return;
+        if (me->fVirtioOn && !me->fVirtio.flush(kScanResource, 0, 0, me->fWidth, me->fHeight)) {
+            me->fVirtioOn = false;
+            VFBLOG("virtio-gpu flush failed: the host keeps the last frame (%llu commands, %llu failed)",
+                   me->fVirtio.commands(), me->fVirtio.failures());
+        }
         if (me->fVbl.proc) me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
         uint64_t period; nanoseconds_to_absolutetime(kFrameNs, &period);
         uint64_t now = mach_absolute_time();
@@ -286,10 +299,17 @@ bool NMXVGAFB::start(IOService *provider)
         if (!ok) return false;
     }
     pci->setMemoryEnable(true);
+    {
+        int off = 0;
+        if (PE_parse_boot_argn("-nmxvgafbnovirtio", &off, sizeof(off))) VFBLOG("start: virtio-gpu off (-nmxvgafbnovirtio)");
+        else if (!startVirtio(pci, fBase)) VFBLOG("start: no virtio-gpu scan-out - the VGA BAR stays the scan-out");
+    }
     VFBLOG("start: %ux%u pitch %u at 0x%llx, calling IOFramebuffer::start", fWidth, fHeight, fRowBytes, (unsigned long long)fBase);
     if (!IOFramebuffer::start(provider)) { VFBLOG("start: IOFramebuffer::start failed"); return false; }
     VFBLOG("start: IOFramebuffer::start returned");
-    if (IODeviceMemory *sm = IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight)) {
+    if (fVirtioOn) {
+        fSurfMap = fScanBuf->map();         // ordinary cached RAM: the host reads it through the dmabuf
+    } else if (IODeviceMemory *sm = IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight)) {
         fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
     }
     if (fSurfMap) {
@@ -333,7 +353,56 @@ void NMXVGAFB::stop(IOService *provider)
     OSSafeReleaseNULL(fAccel);
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     OSSafeReleaseNULL(fSurfMap);
+    // QEMU back in VGA mode (the firmware's framebuffer) before the blob's memory goes
+    if (fVirtio.ready()) fVirtio.reset();
+    fVirtioOn = false;
+    OSSafeReleaseNULL(fScanBuf);
     IOFramebuffer::stop(provider);
+}
+
+/*
+ * The scan-out moves from the VGA BAR into guest RAM: a physically contiguous buffer the size of the firmware's mode
+ * (the same pitch, so nothing else changes), given to the host as a blob resource and shown on scanout 0. The VGA
+ * contents are copied over first, so the switch is invisible. fBase becomes the buffer's address: the aperture,
+ * IOFBMemorySize users and NMXAccel's "live scanout" all see the RAM. Any failure resets the device (VGA mode again).
+ */
+bool NMXVGAFB::startVirtio(IOPCIDevice *pci, IOPhysicalAddress vgaBase)
+{
+    if (!fVirtio.init(pci)) return false;
+    uint32_t hw = 0, hh = 0; bool en = false;
+    if (fVirtio.displayInfo(&hw, &hh, &en))
+        VFBLOG("virtio-gpu: host scanout 0 is %ux%u (%s)", hw, hh, en ? "enabled" : "disabled");
+    if (!fVirtio.hasBlob()) {
+        VFBLOG("virtio-gpu: the device offers no blob resources (QEMU: virtio-vga blob=true, memfd guest RAM)");
+        fVirtio.reset();
+        return false;
+    }
+    const uint64_t bytes = ((uint64_t)fRowBytes * fHeight + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    fScanBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x000000FFFFFFF000ull);
+    if (!fScanBuf) { VFBLOG("virtio-gpu: no %llu bytes of contiguous memory for the scan-out", bytes); fVirtio.reset(); return false; }
+    const uint64_t phys = fScanBuf->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    if (IODeviceMemory *vm = IODeviceMemory::withRange(vgaBase, (IOPhysicalLength)fRowBytes * fHeight)) {
+        if (IOMemoryMap *m = vm->map(kIOMapReadOnly)) {
+            memcpy(fScanBuf->getBytesNoCopy(), (const void *)m->getVirtualAddress(), (size_t)fRowBytes * fHeight);
+            m->release();
+        }
+        vm->release();
+    }
+    if (!fVirtio.createBlob(kScanResource, phys, bytes) ||
+        !fVirtio.setScanoutBlob(kScanResource, fWidth, fHeight, fRowBytes) ||
+        !fVirtio.flush(kScanResource, 0, 0, fWidth, fHeight)) {
+        VFBLOG("virtio-gpu: the blob scan-out was refused - back to VGA");
+        fVirtio.reset();
+        OSSafeReleaseNULL(fScanBuf);
+        return false;
+    }
+    fBase = (IOPhysicalAddress)phys;
+    fVirtioOn = true;
+    setProperty("NMXVirtioScanout", true);
+    VFBLOG("virtio-gpu: scan-out is a %ux%u blob in guest RAM at 0x%llx (was VGA 0x%llx)", fWidth, fHeight,
+           (unsigned long long)phys, (unsigned long long)vgaBase);
+    return true;
 }
 
 /*

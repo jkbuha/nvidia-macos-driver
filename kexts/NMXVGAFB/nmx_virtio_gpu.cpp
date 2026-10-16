@@ -1,0 +1,257 @@
+// NMXVirtioGPU: see nmx_virtio_gpu.h. Layouts follow the virtio 1.2 specification (4.1 PCI transport, 2.7 split
+// virtqueues, 5.7 GPU device).
+
+#include "nmx_virtio_gpu.h"
+#include <IOKit/IOLib.h>
+#include <libkern/OSAtomic.h>
+
+#define VGLOG(fmt, ...) do { IOLog("NMXVGAFB: virtio-gpu: " fmt "\n", ##__VA_ARGS__); kprintf("NMXVGAFB: virtio-gpu: " fmt "\n", ##__VA_ARGS__); } while (0)
+
+// ---- PCI transport ------------------------------------------------------------------------------------------------
+enum { kCapVendor = 0x09, kCfgCommon = 1, kCfgNotify = 2, kCfgIsr = 3, kCfgDevice = 4 };
+// common configuration (4.1.4.3)
+enum {
+    kDevFeatureSel = 0x00, kDevFeature = 0x04, kDrvFeatureSel = 0x08, kDrvFeature = 0x0c, kMsixConfig = 0x10,
+    kNumQueues = 0x12, kStatus = 0x14, kCfgGeneration = 0x15, kQueueSel = 0x16, kQueueSize = 0x18,
+    kQueueMsix = 0x1a, kQueueEnable = 0x1c, kQueueNotifyOff = 0x1e, kQueueDesc = 0x20, kQueueDriver = 0x28,
+    kQueueDevice = 0x30,
+};
+enum { kStAck = 1, kStDriver = 2, kStDriverOk = 4, kStFeaturesOk = 8, kStNeedsReset = 0x40, kStFailed = 0x80 };
+static constexpr uint64_t kFVersion1 = 1ull << 32, kFAccessPlatform = 1ull << 33;
+static constexpr uint64_t kFGpuEdid = 1ull << 1, kFGpuBlob = 1ull << 3;
+
+// ---- split virtqueue (2.7) ----------------------------------------------------------------------------------------
+struct VqDesc { uint64_t addr; uint32_t len; uint16_t flags; uint16_t next; };
+enum { kDescNext = 1, kDescWrite = 2 };
+static constexpr uint16_t kMaxQ = 64;
+// offsets in the ring buffer: descriptors, avail ring, used ring, then one command and one response buffer
+enum : uint32_t { kOffDesc = 0, kOffAvail = 1024, kOffUsed = 2048, kOffCmd = 4096, kOffResp = 8192, kRingBytes = 16384 };
+static constexpr uint32_t kCmdMax = 4096, kRespMax = 4096;
+
+// ---- GPU device (5.7.6) -------------------------------------------------------------------------------------------
+enum : uint32_t {
+    kCmdGetDisplayInfo = 0x0100, kCmdResourceUnref = 0x0102, kCmdSetScanout = 0x0103, kCmdResourceFlush = 0x0104,
+    kCmdResourceCreateBlob = 0x010c, kCmdSetScanoutBlob = 0x010d,
+    kRespOkNoData = 0x1100, kRespOkDisplayInfo = 0x1101,
+};
+enum : uint32_t { kBlobMemGuest = 1, kFormatB8G8R8X8 = 2 };
+#pragma pack(push, 1)
+struct GpuHdr { uint32_t type, flags; uint64_t fenceId; uint32_t ctxId; uint8_t ringIdx, pad[3]; };
+struct GpuRect { uint32_t x, y, w, h; };
+struct GpuDisplayInfo { GpuHdr hdr; struct { GpuRect r; uint32_t enabled, flags; } pmodes[16]; };
+struct GpuResourceUnref { GpuHdr hdr; uint32_t resourceId, pad; };
+struct GpuSetScanout { GpuHdr hdr; GpuRect r; uint32_t scanoutId, resourceId; };
+struct GpuResourceFlush { GpuHdr hdr; GpuRect r; uint32_t resourceId, pad; };
+struct GpuMemEntry { uint64_t addr; uint32_t length, pad; };
+struct GpuCreateBlob {
+    GpuHdr hdr; uint32_t resourceId, blobMem, blobFlags, nrEntries; uint64_t blobId, size;
+    GpuMemEntry entry[1];
+};
+struct GpuSetScanoutBlob {
+    GpuHdr hdr; GpuRect r; uint32_t scanoutId, resourceId, width, height, format, pad, strides[4], offsets[4];
+};
+#pragma pack(pop)
+static_assert(sizeof(GpuHdr) == 24, "virtio_gpu_ctrl_hdr");
+static_assert(sizeof(GpuDisplayInfo) == 24 + 16 * 24, "virtio_gpu_resp_display_info");
+static_assert(sizeof(GpuCreateBlob) == 24 + 32 + 16, "virtio_gpu_resource_create_blob + one entry");
+static_assert(sizeof(GpuSetScanoutBlob) == 24 + 16 + 24 + 32, "virtio_gpu_set_scanout_blob");
+
+static inline void mb() { __asm__ __volatile__("mfence" ::: "memory"); }
+static inline uint8_t  rd8 (volatile uint8_t *b, uint32_t o) { return *(volatile uint8_t *)(b + o); }
+static inline uint16_t rd16(volatile uint8_t *b, uint32_t o) { return *(volatile uint16_t *)(b + o); }
+static inline uint32_t rd32(volatile uint8_t *b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
+static inline void wr8 (volatile uint8_t *b, uint32_t o, uint8_t v)  { *(volatile uint8_t *)(b + o) = v; }
+static inline void wr16(volatile uint8_t *b, uint32_t o, uint16_t v) { *(volatile uint16_t *)(b + o) = v; }
+static inline void wr32(volatile uint8_t *b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
+static inline void wr64(volatile uint8_t *b, uint32_t o, uint64_t v) { wr32(b, o, (uint32_t)v); wr32(b, o + 4, (uint32_t)(v >> 32)); }
+
+volatile uint8_t *NMXVirtioGPU::mapCap(uint8_t bar, uint32_t offset, uint32_t length)
+{
+    if (bar > 5) return nullptr;
+    if (!fBarMap[bar]) {
+        fBarMap[bar] = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + bar * 4, kIOMapInhibitCache);
+        if (!fBarMap[bar]) { VGLOG("BAR%u would not map", bar); return nullptr; }
+    }
+    if ((uint64_t)offset + length > fBarMap[bar]->getLength()) {
+        VGLOG("capability [0x%x + 0x%x] lies outside BAR%u (0x%llx)", offset, length, bar,
+              (unsigned long long)fBarMap[bar]->getLength());
+        return nullptr;
+    }
+    return (volatile uint8_t *)(fBarMap[bar]->getVirtualAddress() + offset);
+}
+
+bool NMXVirtioGPU::init(IOPCIDevice *pci)
+{
+    fPci = pci;
+    fLock = IOLockAlloc();
+    if (!fLock) return false;
+    // the vendor capabilities: the first of each type is the one to use (4.1.4)
+    uint8_t off = pci->configRead8(kIOPCIConfigCapabilitiesPtr) & ~3;
+    for (int guard = 0; off && guard < 48; guard++) {
+        uint8_t id = pci->configRead8(off), next = pci->configRead8(off + 1) & ~3;
+        if (id == kCapVendor) {
+            uint8_t type = pci->configRead8(off + 3), bar = pci->configRead8(off + 4);
+            uint32_t o = pci->configRead32(off + 8), len = pci->configRead32(off + 12);
+            if (type == kCfgCommon && !fCommon) fCommon = mapCap(bar, o, len);
+            else if (type == kCfgNotify && !fNotifyBase) { fNotifyBase = mapCap(bar, o, len); fNotifyMult = pci->configRead32(off + 16); }
+            else if (type == kCfgIsr && !fIsr) fIsr = mapCap(bar, o, len);
+            else if (type == kCfgDevice && !fDevCfg) fDevCfg = mapCap(bar, o, len);
+        }
+        off = next;
+    }
+    if (!fCommon || !fNotifyBase) { VGLOG("no modern virtio capabilities (common %p notify %p)", fCommon, fNotifyBase); reset(); return false; }
+    pci->setMemoryEnable(true);
+    pci->setBusLeadEnable(true);
+
+    // reset, then ACKNOWLEDGE | DRIVER (3.1.1)
+    wr8(fCommon, kStatus, 0);
+    for (int i = 0; i < 1000 && rd8(fCommon, kStatus) != 0; i++) IODelay(100);
+    wr8(fCommon, kStatus, kStAck);
+    wr8(fCommon, kStatus, kStAck | kStDriver);
+    wr32(fCommon, kDevFeatureSel, 0); uint64_t have = rd32(fCommon, kDevFeature);
+    wr32(fCommon, kDevFeatureSel, 1); have |= (uint64_t)rd32(fCommon, kDevFeature) << 32;
+    if (!(have & kFVersion1)) { VGLOG("device features 0x%llx lack VERSION_1", (unsigned long long)have); reset(); return false; }
+    uint64_t want = kFVersion1 | (have & (kFGpuBlob | kFGpuEdid | kFAccessPlatform));
+    wr32(fCommon, kDrvFeatureSel, 0); wr32(fCommon, kDrvFeature, (uint32_t)want);
+    wr32(fCommon, kDrvFeatureSel, 1); wr32(fCommon, kDrvFeature, (uint32_t)(want >> 32));
+    wr8(fCommon, kStatus, kStAck | kStDriver | kStFeaturesOk);
+    if (!(rd8(fCommon, kStatus) & kStFeaturesOk)) { VGLOG("device refused features 0x%llx", (unsigned long long)want); reset(); return false; }
+    fBlob = want & kFGpuBlob; fEdid = want & kFGpuEdid;
+    if (!setupQueue()) { reset(); return false; }
+    wr8(fCommon, kStatus, kStAck | kStDriver | kStFeaturesOk | kStDriverOk);
+    fReady = true;
+    VGLOG("up: device features 0x%llx, using 0x%llx (blob %s, edid %s), control queue %u entries",
+          (unsigned long long)have, (unsigned long long)want, fBlob ? "yes" : "NO", fEdid ? "yes" : "no", fQSize);
+    return true;
+}
+
+bool NMXVirtioGPU::setupQueue()
+{
+    wr16(fCommon, kQueueSel, 0);
+    uint16_t max = rd16(fCommon, kQueueSize);
+    if (!max) { VGLOG("control queue missing"); return false; }
+    fQSize = max < kMaxQ ? max : kMaxQ;
+    wr16(fCommon, kQueueSize, fQSize);
+    fRing = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kRingBytes, 0x000000FFFFFFF000ull);
+    if (!fRing) { VGLOG("no memory for the control queue"); return false; }
+    fRingKva = (uint8_t *)fRing->getBytesNoCopy();
+    bzero(fRingKva, kRingBytes);
+    fRingPhys = fRing->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    wr16(fCommon, kQueueMsix, 0xffff);         // no interrupt: the driver polls
+    wr64(fCommon, kQueueDesc, fRingPhys + kOffDesc);
+    wr64(fCommon, kQueueDriver, fRingPhys + kOffAvail);
+    wr64(fCommon, kQueueDevice, fRingPhys + kOffUsed);
+    uint16_t noff = rd16(fCommon, kQueueNotifyOff);
+    fNotify = (volatile uint16_t *)(fNotifyBase + (uint32_t)noff * fNotifyMult);
+    wr16(fCommon, kQueueEnable, 1);
+    fAvailIdx = fUsedSeen = 0;
+    return true;
+}
+
+void NMXVirtioGPU::reset()
+{
+    if (fCommon) wr8(fCommon, kStatus, 0);    // QEMU: back to VGA mode
+    fReady = false;
+    OSSafeReleaseNULL(fRing);
+    fRingKva = nullptr;
+    for (auto &m : fBarMap) OSSafeReleaseNULL(m);
+    fCommon = fNotifyBase = fIsr = fDevCfg = nullptr;
+    fNotify = nullptr;
+    if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+}
+
+uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint32_t respLen)
+{
+    if (!fReady || cmdLen > kCmdMax || respLen > kRespMax) return 0;
+    IOLockLock(fLock);
+    memcpy(fRingKva + kOffCmd, cmd, cmdLen);
+    bzero(fRingKva + kOffResp, respLen);
+    VqDesc *d = (VqDesc *)(fRingKva + kOffDesc);
+    d[0] = { fRingPhys + kOffCmd, cmdLen, kDescNext, 1 };
+    d[1] = { fRingPhys + kOffResp, respLen, kDescWrite, 0 };
+    volatile uint16_t *avail = (volatile uint16_t *)(fRingKva + kOffAvail);   // flags, idx, ring[]
+    avail[2 + (fAvailIdx % fQSize)] = 0;
+    mb();
+    avail[1] = ++fAvailIdx;
+    mb();
+    *fNotify = 0;
+    volatile uint16_t *used = (volatile uint16_t *)(fRingKva + kOffUsed);     // flags, idx, ring[]
+    uint32_t type = 0;
+    // up to 1 s: the host's GL display can take a frame or two to take a new scanout
+    for (int i = 0; i < 100000; i++) {
+        mb();
+        if (used[1] != fUsedSeen) {
+            fUsedSeen = used[1];
+            if (resp) memcpy(resp, fRingKva + kOffResp, respLen);
+            type = ((GpuHdr *)(fRingKva + kOffResp))->type;
+            break;
+        }
+        IODelay(10);
+    }
+    fCommands++;
+    if (!type) {
+        fFailures++;
+        // the device still owns descriptors 0 and 1: no further command is safe
+        fReady = false;
+        VGLOG("command 0x%x timed out; virtio-gpu disabled", ((const GpuHdr *)cmd)->type);
+    }
+    IOLockUnlock(fLock);
+    return type;
+}
+
+bool NMXVirtioGPU::submitNoData(const void *cmd, uint32_t cmdLen, const char *what)
+{
+    GpuHdr r;
+    uint32_t t = submit(cmd, cmdLen, &r, sizeof r);
+    if (t == kRespOkNoData) return true;
+    if (t) { fFailures++; VGLOG("%s: response 0x%x", what, t); }
+    return false;
+}
+
+bool NMXVirtioGPU::displayInfo(uint32_t *w, uint32_t *h, bool *enabled)
+{
+    GpuHdr c = {}; c.type = kCmdGetDisplayInfo;
+    GpuDisplayInfo r;
+    if (submit(&c, sizeof c, &r, sizeof r) != kRespOkDisplayInfo) return false;
+    *w = r.pmodes[0].r.w; *h = r.pmodes[0].r.h; *enabled = r.pmodes[0].enabled != 0;
+    return true;
+}
+
+bool NMXVirtioGPU::createBlob(uint32_t resourceId, uint64_t phys, uint64_t size)
+{
+    GpuCreateBlob c = {};
+    c.hdr.type = kCmdResourceCreateBlob;
+    c.resourceId = resourceId; c.blobMem = kBlobMemGuest; c.blobFlags = 0; c.nrEntries = 1; c.size = size;
+    c.entry[0] = { phys, (uint32_t)size, 0 };
+    return submitNoData(&c, sizeof c, "RESOURCE_CREATE_BLOB");
+}
+
+bool NMXVirtioGPU::unrefResource(uint32_t resourceId)
+{
+    GpuResourceUnref c = {}; c.hdr.type = kCmdResourceUnref; c.resourceId = resourceId;
+    return submitNoData(&c, sizeof c, "RESOURCE_UNREF");
+}
+
+bool NMXVirtioGPU::setScanoutBlob(uint32_t resourceId, uint32_t w, uint32_t h, uint32_t stride)
+{
+    GpuSetScanoutBlob c = {};
+    c.hdr.type = kCmdSetScanoutBlob;
+    c.r = { 0, 0, w, h };
+    c.scanoutId = 0; c.resourceId = resourceId; c.width = w; c.height = h; c.format = kFormatB8G8R8X8;
+    c.strides[0] = stride;
+    return submitNoData(&c, sizeof c, "SET_SCANOUT_BLOB");
+}
+
+bool NMXVirtioGPU::disableScanout()
+{
+    GpuSetScanout c = {}; c.hdr.type = kCmdSetScanout;
+    return submitNoData(&c, sizeof c, "SET_SCANOUT(0)");
+}
+
+bool NMXVirtioGPU::flush(uint32_t resourceId, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    GpuResourceFlush c = {};
+    c.hdr.type = kCmdResourceFlush; c.r = { x, y, w, h }; c.resourceId = resourceId;
+    return submitNoData(&c, sizeof c, "RESOURCE_FLUSH");
+}
