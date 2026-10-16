@@ -15,9 +15,11 @@
       <key>IOProviderClass</key><string>IOPCIDevice</string>
       <!-- QEMU virtio-vga and std VGA (bochs) -->
       <key>IOPCIMatch</key><string>0x10501af4 0x11111234</string>
-      <!-- above the firmware framebuffer (IONDRVFramebuffer, 20000); if start() declines, that one still takes it -->
-      <key>IOProbeScore</key><integer>60000</integer>
+      <!-- the firmware framebuffer's category (IONDRVFramebuffer, score 20000): only one of the two drives the device,
+           and with this one there is no ".Display_boot" second display (WindowServer gave it a context without a
+           display pipe and its compositor asserted). If probe/start declines, IONDRVFramebuffer takes the device. -->
       <key>IOMatchCategory</key><string>IOFramebuffer</string>
+      <key>IOProbeScore</key><integer>60000</integer>
     </dict>
   </dict>
   <key>OSBundleLibraries</key><dict>

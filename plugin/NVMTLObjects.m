@@ -3541,6 +3541,8 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     return b;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)off {
+    { static int n; if (n++ < 40) nvlog("TRACE heap %p newTextureWithDescriptor:offset:%lu %lux%lu fmt %lu", (__bridge void *)self, (unsigned long)off,
+          (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat); }
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     extern int nvmtl_depthfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect);
     extern nvk_queue *nvmtl_device_queue(void);
@@ -3676,6 +3678,8 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     return t;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
+    { static int n; if (n++ < 40) nvlog("TRACE heap %p (%lu bytes, type %ld) newTextureWithDescriptor: %lux%lu fmt %lu usage 0x%lx storage %lu", (__bridge void *)self,
+          (unsigned long)_size, (long)_type, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (unsigned long)d.usage, (unsigned long)d.storageMode); }
     if (!d) return nil;
     MTLSizeAndAlign sa = [_dev heapTextureSizeAndAlignWithDescriptor:d];
     NSUInteger charge = sa.size;

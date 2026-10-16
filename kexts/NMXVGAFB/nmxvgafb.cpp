@@ -11,11 +11,13 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IONVRAM.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include "../NMIntelFB/nvrm_vram_abi.h"
 
-#define VFBLOG(fmt, ...) IOLog("NMXVGAFB: " fmt "\n", ##__VA_ARGS__)
+// IOLog and kprintf both: a hang during start leaves only the serial console
+#define VFBLOG(fmt, ...) do { IOLog("NMXVGAFB: " fmt "\n", ##__VA_ARGS__); kprintf("NMXVGAFB: " fmt "\n", ##__VA_ARGS__); } while (0)
 
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -23,12 +25,6 @@ extern "C" { KMOD_EXPLICIT_DECL(com.nullmoth.NMXVGAFB, "0.1", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
 
-namespace {
-IOPMPowerState kPowerStates[2] = {
-    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
-};
-}
 
 class NMXVGAFB : public IOFramebuffer {
     OSDeclareDefaultStructors(NMXVGAFB)
@@ -61,7 +57,9 @@ public:
     void stop(IOService *provider) override;
 
     IOReturn enableController() override { return kIOReturnSuccess; }
-    bool isConsoleDevice() override { return true; }
+    // Not the kernel console: with true, IOGraphics moved the text console onto this framebuffer during boot and the
+    // machine stopped (console and serial output both, right after "IOG flags"). WindowServer does not need it.
+    bool isConsoleDevice() override { return false; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
         if (aperture != kIOFBSystemAperture) return nullptr;
         return IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight);
@@ -167,16 +165,40 @@ public:
 
 OSDefineMetaClassAndStructors(NMXVGAFB, IOFramebuffer)
 
+// Opt-in, as NMXGPU is: boot-arg nmxvgafb=1, or the one-shot NVRAM variable nullmoth-vgafb-once (consumed here, so a
+// start that hangs is followed by one with the firmware framebuffer). Declining leaves the display to IONDRVFramebuffer.
+static bool opted_in()
+{
+    int v = 0;
+    if (PE_parse_boot_argn("-nmxvgafboff", &v, sizeof(v))) return false;
+    if (PE_parse_boot_argn("nmxvgafb", &v, sizeof(v)) && v != 0) return true;
+    bool once = false;
+    if (IORegistryEntry *e = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+        if (IODTNVRAM *n = OSDynamicCast(IODTNVRAM, e)) {
+            if (OSObject *o = n->copyProperty("nullmoth-vgafb-once")) {
+                o->release();
+                once = true;
+                if (const OSSymbol *k = OSSymbol::withCString("nullmoth-vgafb-once")) { n->removeProperty(k); k->release(); }
+                n->sync();
+            }
+        }
+        e->release();
+    }
+    return once;
+}
+
 IOService *NMXVGAFB::probe(IOService *provider, SInt32 *score)
 {
     if (!OSDynamicCast(IOPCIDevice, provider)) return nullptr;
-    if (PE_parse_boot_argn("-nmxvgafboff", nullptr, 0)) { VFBLOG("off by boot-arg"); return nullptr; }
+    if (!opted_in()) { VFBLOG("not opted in (nmxvgafb=1 or NVRAM nullmoth-vgafb-once) - the firmware framebuffer keeps the display"); return nullptr; }
+    VFBLOG("probe: opted in");
     return IOFramebuffer::probe(provider, score);
 }
 
 bool NMXVGAFB::start(IOService *provider)
 {
     // the mode the firmware lit (GOP): base, size and pitch of the linear framebuffer
+    VFBLOG("start: reading the firmware framebuffer");
     PE_Video v;
     bzero(&v, sizeof(v));
     IOPlatformExpert *pe = getPlatform();
@@ -199,8 +221,34 @@ bool NMXVGAFB::start(IOService *provider)
             fBase + (uint64_t)fRowBytes * fHeight <= m->getPhysicalAddress() + m->getLength()) inBar = true;
     }
     if (!inBar) { VFBLOG("firmware framebuffer 0x%llx is not in this device's BARs", (unsigned long long)fBase); return false; }
+    // The firmware framebuffer (IONDRVFramebuffer, from the system kernel collection, which loads right before this
+    // one) must be gone before this one starts: with both on one device the kernel froze (console and serial stopped at
+    // "IOG flags"), or panicked in a power-change callout. It may not have attached yet, so wait for it (10 s at most).
+    for (int i = 0; i < 50; i++) {
+        IOService *ndrv = nullptr;
+        if (OSIterator *it = pci->getClientIterator()) {
+            while (OSObject *o = it->getNextObject()) {
+                IOService *c = OSDynamicCast(IOService, o);
+                if (c && c != this && c->metaCast("IOFramebuffer") && !c->isInactive()) { ndrv = c; ndrv->retain(); break; }
+            }
+            it->release();
+        }
+        if (ndrv) {
+            VFBLOG("start: terminating %s (%s) on this device after %d ms", ndrv->getName(),
+                   ndrv->getMetaClass()->getClassName(), i * 200);
+            bool ok = ndrv->terminate(kIOServiceRequired | kIOServiceSynchronous);
+            VFBLOG("start: terminate %s", ok ? "done" : "FAILED - declining");
+            ndrv->release();
+            if (!ok) return false;
+            break;
+        }
+        if (i == 49) VFBLOG("start: no firmware framebuffer appeared in 10 s - going ahead");
+        else IOSleep(200);
+    }
     pci->setMemoryEnable(true);
-    if (!IOFramebuffer::start(provider)) return false;
+    VFBLOG("start: %ux%u pitch %u at 0x%llx, calling IOFramebuffer::start", fWidth, fHeight, fRowBytes, (unsigned long long)fBase);
+    if (!IOFramebuffer::start(provider)) { VFBLOG("start: IOFramebuffer::start failed"); return false; }
+    VFBLOG("start: IOFramebuffer::start returned");
     if (IODeviceMemory *sm = IODeviceMemory::withRange(fBase, (IOPhysicalLength)fRowBytes * fHeight)) {
         fSurfMap = sm->map(kIOMapWriteCombineCache); sm->release();
     }
@@ -210,12 +258,20 @@ bool NMXVGAFB::start(IOService *provider)
         setProperty("IOFBDependentIndex", 0ull, 32);
     } else VFBLOG("the framebuffer would not map write-combined: no accelerated frames for it");
     setProperty("built-in", kOSBooleanTrue);
+    // the timing AGDC link-config answers read (NMXAGDC, from NVRMAGDC: NVRMFB publishes the same record); the same
+    // numbers as getTimingInfoForDisplayMode: pixel clock in Hz, refresh in mHz, sync polarity positive
+    {
+        UInt32 k5[13] = { 0x4b350001u, (UInt32)fPclk, fWidth, fWidth + 48, fWidth + 80, fHT, fHeight, fHeight + 3,
+                          fHeight + 8, fVT, 60000u, 1u, 1u };
+        if (OSData *k5d = OSData::withBytes(k5, sizeof k5)) { setProperty("NVRMTiming", k5d); k5d->release(); }
+    }
     fVblTimer = thread_call_allocate(vblFire, this);
     if (fVblTimer) {
         uint64_t d; clock_interval_to_deadline((uint32_t)(kFrameNs / 1000), kMicrosecondScale, &d);
         fVblNext = d; thread_call_enter_delayed(fVblTimer, d);
     }
-    registerPowerDriver(this, kPowerStates, 2);
+    // No registerPowerDriver here (NMIntelFB has one): IOFramebuffer::start sets up power management with its own
+    // power states, and a second registration with two states panicked in a power-change callout (read at 0x120).
     VFBLOG("%ux%u pitch %u at 0x%llx adopted from the firmware%s", fWidth, fHeight, fRowBytes, (unsigned long long)fBase,
            fVblTimer ? ", 60 Hz VBL timer" : ", NO VBL TIMER");
     return true;

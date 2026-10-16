@@ -772,7 +772,11 @@ static char nvmtl_surface_cache_key;
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
         if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
             objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-        return [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
+        id<MTLTexture> t = [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
+        { static int n; if (n++ < 40) nvlog("TRACE newTextureWithDescriptor:iosurface: %lux%lu fmt %lu usage 0x%lx storage %lu surface %u plane %lu -> %p",
+              (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (unsigned long)d.usage, (unsigned long)d.storageMode,
+              surf ? IOSurfaceGetID(surf) : 0, (unsigned long)plane, (__bridge void *)t); }
+        return t;
     }
 }
 - (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache {
