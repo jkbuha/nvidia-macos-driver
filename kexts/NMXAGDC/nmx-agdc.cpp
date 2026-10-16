@@ -156,6 +156,7 @@ IOReturn NMXDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
 
 static int gAgdcState = 0; static NMXDeviceControl *gAgdc = nullptr; static thread_call_t gAgdcCall = nullptr; static int gAgdcWant = 0;
 static IOService *gAgdcFBRef = nullptr;
+static IOService *gAgdcHintFB = nullptr, *gAgdcHintPCI = nullptr;   // from nmxAgdcUp (NMXAccel's framebuffer and GPU)
 static void nvdaAgdcDropTable(void)
 {
     unsigned n = gAgdcNFB; gAgdcNFB = 0;
@@ -167,11 +168,15 @@ static void nvdaAgdcDropFB(void) { if (gAgdcFBRef) { gAgdcFBRef->release(); gAgd
 static void nvdaAgdcTargets(IOService **pci, IOService **fb)
 {
     *pci = nullptr; *fb = nullptr;
+    // the framebuffer and GPU NMXAccel handed to nmxAgdcUp: it can arm the display while the framebuffer is still
+    // registering, when a matching lookup does not find it yet; the lookups below are the fallback
+    IOService *f = gAgdcHintFB, *p = gAgdcHintPCI;
+    if (f && p && p->metaCast("IOPCIDevice")) { f->retain(); gAgdcFBRef = f; *fb = f; *pci = p; return; }
     OSDictionary *m = IOService::serviceMatching("NMXVGAFB"); if (!m) return;
-    IOService *f = IOService::copyMatchingService(m); m->release(); if (!f) return;
+    f = IOService::copyMatchingService(m); m->release(); if (!f) return;
     OSDictionary *g = IOService::serviceMatching("NMXGPU"); IOService *gpu = g ? IOService::copyMatchingService(g) : nullptr;
     OSSafeReleaseNULL(g);
-    IOService *p = gpu ? gpu->getProvider() : nullptr; OSSafeReleaseNULL(gpu);
+    p = gpu ? gpu->getProvider() : nullptr; OSSafeReleaseNULL(gpu);
     if (!p || !p->metaCast("IOPCIDevice")) { f->release(); return; }
     gAgdcFBRef = f; *fb = f; *pci = p;
 }
@@ -304,7 +309,9 @@ IOReturn NMXAGDCLoader::callPlatformFunction(const OSSymbol *fn, bool wait, void
 {
     if (fn && fn->isEqualTo("nmxAgdcUp")) {
         gAgdcK5 = 1; gAgdcWant = 1;
+        gAgdcHintPCI = OSDynamicCast(IOService, (OSObject *)p1); gAgdcHintFB = OSDynamicCast(IOService, (OSObject *)p2);
         OSIncrementAtomic(&gAgdcBusy); nvdaAgdcWorkBody(); OSDecrementAtomic(&gAgdcBusy);
+        gAgdcHintPCI = gAgdcHintFB = nullptr;   // not retained: only for this call
         FBLOG("AGDC: brought up for the VM display -> state %d", gAgdcState);
         return gAgdcState == 1 ? kIOReturnSuccess : kIOReturnError;
     }
