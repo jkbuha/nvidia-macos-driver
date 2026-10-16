@@ -557,6 +557,16 @@ public:
                 ALOG("sysctl debug.nvaccelfb=%d: scanout-backed display pipe ENABLED, re-delivering the mode change", how);
                 gAccel->deliverModeChange();
             }
+#ifdef NMX_ACCEL
+            // A VM display has no power transitions of its own (NMXVGAFB registers no power driver: a second
+            // registration over IOFramebuffer's panicked), so the "did power on" that activates a display pipe never
+            // came and the family refused every transaction ("Fallback GPU Display Pipe transaction submission
+            // failed"). Deliver it for each registered head.
+            if (gNmxVmDisplay && gAccel->fDM) {
+                for (unsigned i = 0; i < gAccel->fDM->getFramebufferCount(); i++) gAccel->fDM->framebuffer_did_power_on(i);
+                gAccel->reportPipeGates("after framebuffer_did_power_on");
+            }
+#endif
             if (gAccel->fRegLock) IOLockUnlock(gAccel->fRegLock);
             return;
         }
@@ -1788,6 +1798,20 @@ static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
     NVMemoryMap *mm = OSDynamicCast(NVMemoryMap, map);
     if (!mm || !len) return 0;
     if (mm->fGpuVa) return mm->fGpuVa;
+#ifdef NMX_ACCEL
+    {
+        // AMD/Intel: Metal's GPU work runs on Mesa's own GPU VM (RADV/ANV), so the family's per-task GPU address of a
+        // mapping is only a unique number to it (WindowServer's mapping of the scanout resource asked for one; with
+        // none, nothing was ever presented). A bump allocator in a range no GPU uses.
+        static volatile SInt64 gNmxNextVa = 0x100000000000ll;
+        unsigned long long a = align > 0x10000 ? align : 0x10000;
+        unsigned long long sz = (len + a - 1) & ~(a - 1);
+        unsigned long long va = (unsigned long long)OSAddAtomic64((SInt64)(sz + a), &gNmxNextVa);
+        va = (va + a - 1) & ~(a - 1);
+        mm->fGpuVa = va; mm->fVaLen = len; mm->fMapped = true;
+        return va;
+    }
+#endif
 
     struct NVRMRmHandles h;
     if (!nvAccelRmHandles(&h)) return 0;
