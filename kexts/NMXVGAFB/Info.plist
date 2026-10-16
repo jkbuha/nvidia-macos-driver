@@ -11,7 +11,7 @@
   <key>IOKitPersonalities</key><dict>
     <key>NMXVGAFB</key><dict>
       <key>CFBundleIdentifier</key><string>com.nullmoth.NMXVGAFB</string>
-      <key>IOClass</key><string>NMXVGAFB</string>
+      <key>IOClass</key><string>NMXIntelVGAFB</string>
       <key>IOProviderClass</key><string>IOPCIDevice</string>
       <!-- QEMU virtio-vga and std VGA (bochs) -->
       <key>IOPCIMatch</key><string>0x10501af4 0x11111234</string>
@@ -20,6 +20,16 @@
            display pipe and its compositor asserted). If probe/start declines, IONDRVFramebuffer takes the device. -->
       <key>IOMatchCategory</key><string>IOFramebuffer</string>
       <key>IOProbeScore</key><integer>60000</integer>
+    </dict>
+    <key>NMXVFFramebufferClaim</key><dict>
+      <key>CFBundleIdentifier</key><string>com.nullmoth.NMXVGAFB</string>
+      <key>IOClass</key><string>NMXVFFramebufferClaim</string>
+      <key>IOProviderClass</key><string>IOPCIDevice</string>
+      <!-- an Intel display device (the SR-IOV VF NMXGPU drives); probe() skips the firmware's display device -->
+      <key>IOPCIMatch</key><string>0x00008086&amp;0x0000ffff</string>
+      <key>IOPCIClassMatch</key><string>0x03000000&amp;0xff000000</string>
+      <key>IOProbeScore</key><integer>60000</integer>
+      <key>IOMatchCategory</key><string>IOFramebuffer</string>
     </dict>
   </dict>
   <key>OSBundleLibraries</key><dict>
