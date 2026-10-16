@@ -58,6 +58,12 @@ public:
     void stop(IOService *provider) override;
 
     IOReturn enableController() override { return kIOReturnSuccess; }
+    // NMXAccel registers this head only once IOGraphics has opened it: the display pipe reads state open() sets up
+    IOReturn open() override {
+        IOReturn r = IOFramebuffer::open();
+        if (r == kIOReturnSuccess && opened) setProperty("NMXVGAFBOpen", kOSBooleanTrue);
+        return r;
+    }
     // Not the kernel console: with true, IOGraphics moved the text console onto this framebuffer during boot and the
     // machine stopped (console and serial output both, right after "IOG flags"). WindowServer does not need it.
     bool isConsoleDevice() override { return false; }
