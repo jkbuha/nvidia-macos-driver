@@ -42,6 +42,9 @@ static_assert(sizeof(NVAGDCVendorInfo) == 0x2c, "AGDCVendorInfo_t is 0x2c");
 static_assert(sizeof(NVAGDCGPUCapability) == 0xdc, "AGDCGPUCapability_t is 0xdc");
 
 static int    gAgdcK5 = 0;
+static int    gAgdcGamma = 1;          // answer plane 0's gamma capability (0x711 type 2)
+static SInt64 gAgdcGammaAnswers = 0;
+static int    gAgdc711Types = 0;       // bit t = an extended-capability query of type t (0x711)
 static SInt64 gAgdcK5Link = 0, gAgdcK5Caps = 0;
 static int    gAgdcK5Why = 0;
 static SInt64 gAgdcCmds = 0, gAgdcUnsupported = 0;
@@ -144,6 +147,37 @@ IOReturn NMXDeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned l
         }
         gAgdcMaxFBOut = (int)c->maxFramebuffers;
         return kIOReturnSuccess;
+    }
+    if (cmd == NVK5_CMD_FBCAPEX && out && outSize && *outSize == sizeof(struct NVAGDCFBExtCap)) {
+        struct NVAGDCFBExtCap *c = (struct NVAGDCFBExtCap *)out;
+        const uint32_t type = c->type;
+        OSBitOrAtomic(type, (volatile UInt32 *)&gAgdc711Types);
+        if ((type == 1 || type == 2 || type == 4) && gAgdcGamma && c->fbIndex == 0) {
+            nvk5_zero(c, sizeof *c); c->fbIndex = 0; c->type = type; c->count = 1;
+            uint8_t *e = c->entry[0];
+            nvk5_put32(e, 0x000, 0x80004);                        // flags; bit 2 is what CoreDisplay checks
+            nvk5_put32(e, 0x004, 1); nvk5_put32(e, 0x008, 0);    // plane 0
+            if (type == 2) {                                      // gamma: a 1024-entry 3-channel 16-bit table
+                nvk5_put32(e, 0x010, 0x200);
+                nvk5_put32(e, 0x020, 0x00000000u);                // 0.0f
+                nvk5_put32(e, 0x024, 0x3f800000u);                // 1.0f
+                nvk5_put32(e, 0x028, 1024); nvk5_put32(e, 0x02c, 0);
+            } else if (type == 4) {                               // linearization: sRGB (config 0x10) and linear (0x20)
+                c->count = 2;
+                nvk5_put32(e, 0x010, 1); nvk5_put32(e, 0x018, 0x10);
+                nvk5_put32(e, 0x024, 0x3f800000u);
+                uint8_t *e2 = c->entry[1];
+                nvk5_put32(e2, 0x000, 0x80004); nvk5_put32(e2, 0x004, 1);
+                nvk5_put32(e2, 0x010, 1); nvk5_put32(e2, 0x018, 0x20);
+                nvk5_put32(e2, 0x024, 0x3f800000u);
+            } else {                                              // CSC: a 3x3 matrix, coefficients -2..2
+                nvk5_put32(e, 0x010, 1);
+                nvk5_put32(e, 0x024, 0xc0000000u);                // -2.0f
+                nvk5_put32(e, 0x028, 0x40000000u);                // 2.0f
+            }
+            OSAddAtomic64(1, &gAgdcGammaAnswers);
+            return kIOReturnSuccess;
+        }
     }
     if (gAgdcK5 && (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX)) {
         IOReturn k5 = nvdaK5Answer(fFB, cmd, in, inSize, out, outSize);
@@ -274,8 +308,13 @@ SYSCTL_INT (_debug, OID_AUTO, nmxfb_agdc_k5_asked, CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_INT (_debug, OID_AUTO, nmxfb_agdc_k5_link_mask, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcK5LinkMask, 0, "bit i = kAGDCLinkConfig answered for index i");
 SYSCTL_INT (_debug, OID_AUTO, nmxfb_agdc_k5_caps_mask, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcK5CapsMask, 0, "bit i = the plane-scaler capability answered for index i");
 SYSCTL_INT (_debug, OID_AUTO, nmxfb_agdc_k5_last_refused_idx, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcK5LastRefusedIdx, 0, "the index the last BADARG/NOTFOUND refusal named (-1 none); an Unsupported 0x711 type shows in k5_asked only");
+SYSCTL_INT (_debug, OID_AUTO, nmxfb_agdc_gamma, CTLFLAG_RW | CTLFLAG_LOCKED, &gAgdcGamma, 0, "1 = report plane 0's colour capabilities: CSC, linearization, gamma (read when WindowServer starts)");
+SYSCTL_QUAD(_debug, OID_AUTO, nmxfb_agdc_gamma_answers, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdcGammaAnswers, "colour capability queries answered (CSC, linearization, gamma)");
+SYSCTL_INT (_debug, OID_AUTO, nmxfb_agdc_711_types, CTLFLAG_RD | CTLFLAG_LOCKED, &gAgdc711Types, 0, "the extended capability types (0x711) asked for, ORed");
 static void nvdaAgdcRemoveSysctl(void)
 {
+    sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc_gamma); sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc_gamma_answers);
+    sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc_711_types);
     sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc); sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc_cmds);
     sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc_refused); sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc_last_refused);
     sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc_k5); sysctl_unregister_oid(&sysctl__debug_nmxfb_agdc_k5_link);
@@ -287,6 +326,8 @@ static void nvdaAgdcRemoveSysctl(void)
 }
 static void nvdaAgdcInstallSysctl(void)
 {
+    sysctl_register_oid(&sysctl__debug_nmxfb_agdc_gamma); sysctl_register_oid(&sysctl__debug_nmxfb_agdc_gamma_answers);
+    sysctl_register_oid(&sysctl__debug_nmxfb_agdc_711_types);
     sysctl_register_oid(&sysctl__debug_nmxfb_agdc); sysctl_register_oid(&sysctl__debug_nmxfb_agdc_cmds);
     sysctl_register_oid(&sysctl__debug_nmxfb_agdc_refused); sysctl_register_oid(&sysctl__debug_nmxfb_agdc_last_refused);
     sysctl_register_oid(&sysctl__debug_nmxfb_agdc_k5); sysctl_register_oid(&sysctl__debug_nmxfb_agdc_k5_link);
