@@ -24,9 +24,9 @@ static constexpr uint64_t kFGpuEdid = 1ull << 1, kFGpuBlob = 1ull << 3;
 struct VqDesc { uint64_t addr; uint32_t len; uint16_t flags; uint16_t next; };
 enum { kDescNext = 1, kDescWrite = 2 };
 static constexpr uint16_t kMaxQ = 64;
-// offsets in the ring buffer: descriptors, avail ring, used ring, then one command and one response buffer
-enum : uint32_t { kOffDesc = 0, kOffAvail = 1024, kOffUsed = 2048, kOffCmd = 4096, kOffResp = 8192, kRingBytes = 16384 };
-static constexpr uint32_t kCmdMax = 4096, kRespMax = 4096;
+// offsets in the ring buffer: descriptors, avail ring, used ring, then the response buffer; commands have their own
+enum : uint32_t { kOffDesc = 0, kOffAvail = 1024, kOffUsed = 2048, kOffResp = 4096, kRingBytes = 8192 };
+static constexpr uint32_t kCmdMax = 65536, kRespMax = 4096;
 
 // ---- GPU device (5.7.6) -------------------------------------------------------------------------------------------
 enum : uint32_t {
@@ -45,7 +45,7 @@ struct GpuResourceFlush { GpuHdr hdr; GpuRect r; uint32_t resourceId, pad; };
 struct GpuMemEntry { uint64_t addr; uint32_t length, pad; };
 struct GpuCreateBlob {
     GpuHdr hdr; uint32_t resourceId, blobMem, blobFlags, nrEntries; uint64_t blobId, size;
-    GpuMemEntry entry[1];
+    GpuMemEntry entry[1];       // nrEntries of them
 };
 struct GpuSetScanoutBlob {
     GpuHdr hdr; GpuRect r; uint32_t scanoutId, resourceId, width, height, format, pad, strides[4], offsets[4];
@@ -138,6 +138,11 @@ bool NMXVirtioGPU::setupQueue()
     fRingKva = (uint8_t *)fRing->getBytesNoCopy();
     bzero(fRingKva, kRingBytes);
     fRingPhys = fRing->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    fCmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kCmdMax, 0x000000FFFFFFF000ull);
+    if (!fCmd) { VGLOG("no memory for the command area"); return false; }
+    fCmdKva = (uint8_t *)fCmd->getBytesNoCopy();
+    fCmdPhys = fCmd->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
     wr16(fCommon, kQueueMsix, 0xffff);         // no interrupt: the driver polls
     wr64(fCommon, kQueueDesc, fRingPhys + kOffDesc);
     wr64(fCommon, kQueueDriver, fRingPhys + kOffAvail);
@@ -155,6 +160,8 @@ void NMXVirtioGPU::reset()
     fReady = false;
     OSSafeReleaseNULL(fRing);
     fRingKva = nullptr;
+    OSSafeReleaseNULL(fCmd);
+    fCmdKva = nullptr;
     for (auto &m : fBarMap) OSSafeReleaseNULL(m);
     fCommon = fNotifyBase = fIsr = fDevCfg = nullptr;
     fNotify = nullptr;
@@ -165,10 +172,10 @@ uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint
 {
     if (!fReady || cmdLen > kCmdMax || respLen > kRespMax) return 0;
     IOLockLock(fLock);
-    memcpy(fRingKva + kOffCmd, cmd, cmdLen);
+    if (cmd != fCmdKva) memcpy(fCmdKva, cmd, cmdLen);
     bzero(fRingKva + kOffResp, respLen);
     VqDesc *d = (VqDesc *)(fRingKva + kOffDesc);
-    d[0] = { fRingPhys + kOffCmd, cmdLen, kDescNext, 1 };
+    d[0] = { fCmdPhys, cmdLen, kDescNext, 1 };
     d[1] = { fRingPhys + kOffResp, respLen, kDescWrite, 0 };
     volatile uint16_t *avail = (volatile uint16_t *)(fRingKva + kOffAvail);   // flags, idx, ring[]
     avail[2 + (fAvailIdx % fQSize)] = 0;
@@ -225,6 +232,25 @@ bool NMXVirtioGPU::createBlob(uint32_t resourceId, uint64_t phys, uint64_t size)
     c.resourceId = resourceId; c.blobMem = kBlobMemGuest; c.blobFlags = 0; c.nrEntries = 1; c.size = size;
     c.entry[0] = { phys, (uint32_t)size, 0 };
     return submitNoData(&c, sizeof c, "RESOURCE_CREATE_BLOB");
+}
+
+bool NMXVirtioGPU::createBlobSG(uint32_t resourceId, const Range *r, uint32_t n, uint64_t size)
+{
+    if (!n || n > kMaxEntries) return false;
+    const uint32_t len = (uint32_t)(sizeof(GpuCreateBlob) - sizeof(GpuMemEntry) + n * sizeof(GpuMemEntry));
+    if (len > kCmdMax) return false;
+    // built in a stack header plus the entries, then copied: the command area is shared by every command
+    GpuCreateBlob c = {};
+    c.hdr.type = kCmdResourceCreateBlob;
+    c.resourceId = resourceId; c.blobMem = kBlobMemGuest; c.blobFlags = 0; c.nrEntries = n; c.size = size;
+    uint8_t *buf = (uint8_t *)IOMalloc(len);
+    if (!buf) return false;
+    memcpy(buf, &c, sizeof(GpuCreateBlob) - sizeof(GpuMemEntry));
+    GpuMemEntry *e = (GpuMemEntry *)(buf + sizeof(GpuCreateBlob) - sizeof(GpuMemEntry));
+    for (uint32_t i = 0; i < n; i++) e[i] = { r[i].addr, r[i].len, 0 };
+    bool ok = submitNoData(buf, len, "RESOURCE_CREATE_BLOB (scatter)");
+    IOFree(buf, len);
+    return ok;
 }
 
 bool NMXVirtioGPU::unrefResource(uint32_t resourceId)

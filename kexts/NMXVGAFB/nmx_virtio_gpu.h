@@ -25,6 +25,10 @@ public:
     bool displayInfo(uint32_t *w, uint32_t *h, bool *enabled);
     // a guest-memory blob resource over one physically contiguous range
     bool createBlob(uint32_t resourceId, uint64_t phys, uint64_t size);
+    // the same over a scatter list (addr/len pairs, page-aligned); at most kMaxEntries
+    struct Range { uint64_t addr; uint32_t len; };
+    static constexpr uint32_t kMaxEntries = 4000;
+    bool createBlobSG(uint32_t resourceId, const Range *r, uint32_t n, uint64_t size);
     bool unrefResource(uint32_t resourceId);
     // shows the blob on scanout 0 (XRGB8888, little-endian: memory order B G R X)
     bool setScanoutBlob(uint32_t resourceId, uint32_t w, uint32_t h, uint32_t stride);
@@ -42,9 +46,12 @@ private:
     volatile uint8_t *fCommon = nullptr, *fNotifyBase = nullptr, *fIsr = nullptr, *fDevCfg = nullptr;
     uint32_t fNotifyMult = 0;
     volatile uint16_t *fNotify = nullptr;      // the control queue's notify register
-    IOBufferMemoryDescriptor *fRing = nullptr; // descriptors, avail and used rings, then the command/response area
+    IOBufferMemoryDescriptor *fRing = nullptr; // descriptors, avail and used rings, then the response area
     uint64_t fRingPhys = 0;
     uint8_t *fRingKva = nullptr;
+    IOBufferMemoryDescriptor *fCmd = nullptr;  // the command area (a blob's scatter list makes it large)
+    uint64_t fCmdPhys = 0;
+    uint8_t *fCmdKva = nullptr;
     uint16_t fQSize = 0, fAvailIdx = 0, fUsedSeen = 0;
     IOLock *fLock = nullptr;
     bool fReady = false, fBlob = false, fEdid = false;

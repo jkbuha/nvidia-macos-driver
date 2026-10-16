@@ -17,6 +17,8 @@
 #include <pexpert/pexpert.h>
 #include "../NMIntelFB/nvrm_vram_abi.h"
 #include "nmx_virtio_gpu.h"
+#include "nmx_scanout_abi.h"
+#include <mach/mach_time.h>
 
 // IOLog and kprintf both: a hang during start leaves only the serial console
 #define VFBLOG(fmt, ...) do { IOLog("NMXVGAFB: " fmt "\n", ##__VA_ARGS__); kprintf("NMXVGAFB: " fmt "\n", ##__VA_ARGS__); } while (0)
@@ -45,6 +47,19 @@ class NMXVGAFB : public IOFramebuffer {
     static constexpr uint32_t kScanResource = 1;
     bool fVirtioOn = false;
     bool startVirtio(IOPCIDevice *pci, IOPhysicalAddress vgaBase);
+    // Zero-copy: NMXAccel hands over each presented surface and the scan-out is switched to a blob over the surface's
+    // own pages. WindowServer cycles through a few surfaces, so each keeps its blob (its memory prepared) while cached.
+    struct SurfBlob { IOMemoryDescriptor *md; uint32_t surfaceId, res, w, h, pitch; uint64_t lastUse; };
+    static constexpr unsigned kSurfBlobs = 8;
+    SurfBlob fSurf[kSurfBlobs] = {};
+    uint32_t fNextRes = 16;
+    volatile uint32_t fCurRes = 0;        // the resource on scanout 0 (kScanResource or a surface's)
+    uint32_t fCurW = 0, fCurH = 0;
+    IOLock *fScanLock = nullptr;
+    unsigned fSwitchLogs = 0;
+    IOReturn scanoutSurface(NMXScanoutSurface *r);
+    IOReturn scanoutHome();
+    void dropSurfBlob(SurfBlob &b);
     static constexpr uint64_t kFrameNs = 16666667ull;
     // CEA-like timing for the one mode, so WindowServer sees 60 Hz (it showed 0.00 Hz without timing information)
     uint32_t fHT = 0, fVT = 0;
@@ -72,10 +87,17 @@ class NMXVGAFB : public IOFramebuffer {
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         NMXVGAFB *me = (NMXVGAFB *)p0;
         if (me->fStopping) return;
-        if (me->fVirtioOn && !me->fVirtio.flush(kScanResource, 0, 0, me->fWidth, me->fHeight)) {
-            me->fVirtioOn = false;
-            VFBLOG("virtio-gpu flush failed: the host keeps the last frame (%llu commands, %llu failed)",
-                   me->fVirtio.commands(), me->fVirtio.failures());
+        // under the scan-out lock: QEMU refuses to flush a blob that is not on a scanout, which the one just
+        // replaced is; only a lost device (a command timed out) ends the virtio scan-out
+        if (me->fVirtioOn && me->fScanLock) {
+            IOLockLock(me->fScanLock);
+            me->fVirtio.flush(me->fCurRes, 0, 0, me->fCurW, me->fCurH);
+            IOLockUnlock(me->fScanLock);
+            if (!me->fVirtio.ready()) {
+                me->fVirtioOn = false;
+                VFBLOG("virtio-gpu stopped answering: the host keeps the last frame (%llu commands, %llu failed)",
+                       me->fVirtio.commands(), me->fVirtio.failures());
+            }
         }
         if (me->fVbl.proc) me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
         uint64_t period; nanoseconds_to_absolutetime(kFrameNs, &period);
@@ -353,10 +375,12 @@ void NMXVGAFB::stop(IOService *provider)
     OSSafeReleaseNULL(fAccel);
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     OSSafeReleaseNULL(fSurfMap);
-    // QEMU back in VGA mode (the firmware's framebuffer) before the blob's memory goes
-    if (fVirtio.ready()) fVirtio.reset();
+    // QEMU back in VGA mode (the firmware's framebuffer) before the blobs' memory goes
     fVirtioOn = false;
+    if (fVirtio.ready()) fVirtio.reset();
+    for (auto &b : fSurf) if (b.md) { b.md->complete(); b.md->release(); b = {}; }
     OSSafeReleaseNULL(fScanBuf);
+    if (fScanLock) { IOLockFree(fScanLock); fScanLock = nullptr; }
     IOFramebuffer::stop(provider);
 }
 
@@ -398,6 +422,8 @@ bool NMXVGAFB::startVirtio(IOPCIDevice *pci, IOPhysicalAddress vgaBase)
         return false;
     }
     fBase = (IOPhysicalAddress)phys;
+    fScanLock = IOLockAlloc();
+    fCurRes = kScanResource; fCurW = fWidth; fCurH = fHeight;
     fVirtioOn = true;
     setProperty("NMXVirtioScanout", true);
     VFBLOG("virtio-gpu: scan-out is a %ux%u blob in guest RAM at 0x%llx (was VGA 0x%llx)", fWidth, fHeight,
@@ -470,6 +496,12 @@ IOReturn NMXVGAFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
         return fn->isEqualTo(NVRM_VRAM_FN_ALLOC) ? nmxVramAlloc(r) : nmxVramFree(r);
     }
+    if (fn && fn->isEqualTo(NMX_SCANOUT_FN_SURFACE)) {
+        NMXScanoutSurface *r = (NMXScanoutSurface *)p1;
+        if (!r || r->version != NMX_SCANOUT_ABI_VERSION) return kIOReturnBadArgument;
+        return scanoutSurface(r);
+    }
+    if (fn && fn->isEqualTo(NMX_SCANOUT_FN_HOME)) return scanoutHome();
     if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
         NVRMVramRequest *r = (NVRMVramRequest *)p1;
         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
@@ -484,6 +516,91 @@ IOReturn NMXVGAFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
         return kIOReturnSuccess;
     }
     return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+}
+
+void NMXVGAFB::dropSurfBlob(SurfBlob &b)
+{
+    if (!b.md) return;
+    fVirtio.unrefResource(b.res);
+    b.md->complete(); b.md->release();
+    b = {};
+}
+
+/*
+ * The presented surface becomes the scan-out: its pages (prepared, so they stay put) as a blob, cached per surface.
+ * The host reads the surface itself, so a later write into it (the Metal plugin copies a frame out after the GPU
+ * signals) shows with the next VBL flush. Refused (and NMXAccel copies instead) without virtio, for a surface that
+ * is not this mode's size and format, or when the host refuses the blob.
+ */
+IOReturn NMXVGAFB::scanoutSurface(NMXScanoutSurface *r)
+{
+    if (!fVirtioOn || !fScanLock) return kIOReturnNotReady;
+    IOMemoryDescriptor *md = OSDynamicCast(IOMemoryDescriptor, (OSObject *)r->md);
+    if (!md || r->format != 0x42475241u || r->width != fWidth || r->height != fHeight || r->pitch < 4 * r->width)
+        return kIOReturnUnsupported;
+    const uint64_t bytes = ((uint64_t)r->pitch * r->height + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    if (md->getLength() < bytes) return kIOReturnUnsupported;
+    const uint64_t t0 = mach_absolute_time();
+    IOReturn ret = kIOReturnSuccess;
+    IOLockLock(fScanLock);
+    SurfBlob *hit = nullptr, *victim = nullptr;
+    for (auto &b : fSurf) {
+        if (b.md == md && b.surfaceId == r->surfaceId && b.w == r->width && b.h == r->height && b.pitch == r->pitch) { hit = &b; break; }
+        if (b.res == fCurRes && b.md) continue;                 // never the one on screen
+        if (!victim || !b.md || (victim->md && b.lastUse < victim->lastUse)) victim = &b;
+    }
+    if (!hit && victim) {
+        dropSurfBlob(*victim);
+        NMXVirtioGPU::Range *rg = (NMXVirtioGPU::Range *)IOMalloc(sizeof(NMXVirtioGPU::Range) * NMXVirtioGPU::kMaxEntries);
+        uint32_t n = 0; bool fits = rg != nullptr, prepared = false;
+        if (fits) { prepared = md->prepare() == kIOReturnSuccess; fits = prepared; }
+        for (uint64_t off = 0; fits && off < bytes; ) {
+            IOByteCount len = 0;
+            addr64_t pa = md->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+            if (!pa || !len) { fits = false; break; }
+            if (len > bytes - off) len = (IOByteCount)(bytes - off);
+            if (n && rg[n - 1].addr + rg[n - 1].len == pa && (uint64_t)rg[n - 1].len + len < 0x80000000ull) rg[n - 1].len += (uint32_t)len;
+            else if (n < NMXVirtioGPU::kMaxEntries) rg[n++] = { pa, (uint32_t)len };
+            else fits = false;
+            off += len;
+        }
+        const uint32_t res = fNextRes++;
+        if (fits && fVirtio.createBlobSG(res, rg, n, bytes)) {
+            md->retain();
+            *victim = { md, r->surfaceId, res, r->width, r->height, r->pitch, 0 };
+            hit = victim;
+            if (fSwitchLogs < 8) VFBLOG("virtio-gpu: surface 0x%x is blob %u (%u ranges, %llu bytes)", r->surfaceId, res, n, bytes);
+        } else {
+            if (prepared) md->complete();
+            if (fSwitchLogs < 8) VFBLOG("virtio-gpu: surface 0x%x: no blob (%u ranges%s)", r->surfaceId, n, fits ? ", refused by the host" : ", not describable");
+            ret = kIOReturnUnsupported;
+        }
+        if (rg) IOFree(rg, sizeof(NMXVirtioGPU::Range) * NMXVirtioGPU::kMaxEntries);
+    } else if (!hit) ret = kIOReturnNoResources;
+    if (hit) {
+        hit->lastUse = t0;
+        if (hit->res != fCurRes && !fVirtio.setScanoutBlob(hit->res, hit->w, hit->h, hit->pitch)) ret = kIOReturnIOError;
+        else { fCurRes = hit->res; fCurW = hit->w; fCurH = hit->h; fVirtio.flush(fCurRes, 0, 0, fCurW, fCurH); }
+    }
+    IOLockUnlock(fScanLock);
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    r->ns = ns;
+    if (fSwitchLogs < 8) { fSwitchLogs++; VFBLOG("virtio-gpu: scan-out -> surface 0x%x: 0x%x in %llu us", r->surfaceId, ret, ns / 1000); }
+    return ret;
+}
+
+// back to the framebuffer's own buffer (NMXAccel is about to copy a frame into it)
+IOReturn NMXVGAFB::scanoutHome()
+{
+    if (!fVirtioOn || !fScanLock) return kIOReturnNotReady;
+    IOLockLock(fScanLock);
+    IOReturn ret = kIOReturnSuccess;
+    if (fCurRes != kScanResource) {
+        if (fVirtio.setScanoutBlob(kScanResource, fWidth, fHeight, fRowBytes)) { fCurRes = kScanResource; fCurW = fWidth; fCurH = fHeight; }
+        else ret = kIOReturnIOError;
+    }
+    IOLockUnlock(fScanLock);
+    return ret;
 }
 
 /*
