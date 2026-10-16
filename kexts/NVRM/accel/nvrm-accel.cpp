@@ -65,6 +65,9 @@ static int gNvAccelArmed = 0;
 static int gNvHeadless = 0;
 #ifdef NMX_ACCEL
 static bool gNmxVmDisplay = false;   // NMXVGAFB (a VM's display) is published: it becomes head 0 of this accelerator
+class NVAccel;
+static void nmxVmDisplayPublished(NVAccel *a);
+static volatile UInt32 gNmxPhase1Done = 0, gNmxPhase2Done = 0;   // VM display arming (see nmxArmPhase1)
 #endif
 #ifdef NMX_ACCEL
 SYSCTL_INT(_debug, OID_AUTO, nmxaccel_headless, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvHeadless, 0,
@@ -282,7 +285,7 @@ public:
             gNvHeadless = 0;
             me->removeProperty("NMXAccelHeadless");
             nmxInstallVmSysctls();
-            ALOG("VM display NMXVGAFB published: not headless; WindowServer composites here once armed (debug.nvaccelfb)");
+            ALOG("VM display NMXVGAFB published: not headless; arming its display for WindowServer");
         }
 #endif
         unsigned idx = 0;
@@ -317,6 +320,9 @@ public:
                  "and WindowServer composites it only after a WindowServer restart", idx);
         else
             ALOG("  to register it:  sudo sysctl -w debug.nvaccelfb=1   (2 = re-run the family's own sweep)");
+#ifdef NMX_ACCEL
+        if (gNmxVmDisplay && idx == 0 && me->fFB == newService) nmxVmDisplayPublished(me);
+#endif
         return true;
     }
     // Headless GPU (laptops whose panel and outputs are all on the Intel or AMD GPU: issues #76, #106). NVKMS finds no
@@ -679,7 +685,14 @@ public:
                     ALOG("watching for an Intel built-in panel (NMIntelFB) -> notifier %p", fIntelNote);
                 }
                 nvaccelInstallSysctl();
-                if (getProperty("MetalPluginName")) {
+                // under the registration lock: a VM display that published before this start armed (phase 1, on its
+                // own thread) as soon as the notification above was installed, and its plugin name must stay
+                if (fRegLock) IOLockLock(fRegLock);
+                if (getProperty("MetalPluginName")
+#ifdef NMX_ACCEL
+                    && !gNvAccelArmed
+#endif
+                ) {
                     OSObject *mp = getProperty("MetalPluginName"); if (mp) mp->retain();
                     fMetalPlugin = mp;
                     removeProperty("MetalPluginName");
@@ -687,6 +700,7 @@ public:
                          "`sysctl -w debug.nvaccelfb=1` puts it back, and a reboot takes it away again");
                     armHeadlessCheck();
                 }
+                if (fRegLock) IOLockUnlock(fRegLock);
             } else ALOG("serviceMatching(NVRMFramebuffer) returned NULL -- cannot watch for the framebuffer");
         }
         return r;
@@ -2205,10 +2219,124 @@ static bool nvAccelFlipTo(IOAccelResource2 *res)
     return true;
 }
 
+#ifdef NMX_ACCEL
+/*
+ * Arming a VM display (NMXVGAFB, head 0) for WindowServer, in two phases set by when WindowServer runs:
+ *
+ * WindowServer starts before any kext of the Auxiliary KC has loaded, then waits for the registry to go quiet before it
+ * looks for displays and GPUs; NMXVGAFB holds the registry busy from its start until phase 1 is done. Once quiet,
+ * WindowServer opens the framebuffer itself, and only an opened framebuffer can be registered with the display machine
+ * (the mode change reads state open() sets up: IOFramebuffer::getAttributeExt faulted on NULL + 0x120 before it).
+ *
+ *   phase 1 (a thread call when the head publishes, before WindowServer looks): the scan-out and aperture gates,
+ *     display-pipe transactions, the Metal plugin's name (WindowServer is admitted once debug.nvaccelfb reads 1),
+ *     the AGDC object WindowServer builds its display pipes from (NMXAGDC), then the hold is released.
+ *   phase 2 (inside NMXVGAFB::open(), on WindowServer's thread): the head is registered with the display machine and
+ *     powered on, so it has its display pipe by the time WindowServer's open returns.
+ *
+ * The debug.nvaccelfb / nvaccel_iop / nmxfb_agdc sysctls stay as debugging knobs; nothing needs them.
+ */
+static thread_call_t gNmxArmCall = nullptr;
+static const char *gNmxArmState = "not started";
+
+static void nmxSetIopLocked(NVAccel *a)
+{
+    if (gNvIop) return;
+    if (OSDictionary *caps = OSDictionary::withCapacity(2)) {
+        caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
+        caps->setObject("TransactionsSupported", kOSBooleanTrue);
+        a->setProperty("IOAccelDisplayPipeCapabilities", caps);
+        caps->release();
+        gNvIop = 1;
+    }
+}
+
+static void nmxArmPhase2Locked(NVAccel *a)
+{
+    if (gNmxPhase2Done) return;
+    if (!a->fDM) { ALOG("VM display phase 2: no display machine"); return; }
+    a->registerFramebufferLocked(1);   // found_framebuffer + mode change (already registered: nothing)
+    if (!(gNvHeadsPiped & 1u)) { ALOG("VM display phase 2: head 0 got no display pipe -- WindowServer composites on the CPU"); return; }
+    // NMXVGAFB registers no power driver of its own (a second registration over IOFramebuffer's panicked), so the
+    // "did power on" that activates a display pipe never comes by itself: without it every transaction was refused
+    for (unsigned i = 0; i < a->fDM->getFramebufferCount(); i++) a->fDM->framebuffer_did_power_on(i);
+    a->reportPipeGates("VM display phase 2");
+    gNmxPhase2Done = 1;
+    gNmxArmState = "armed";
+    a->setProperty("NMXDisplay", gNmxArmState);
+    ALOG("VM display phase 2: head 0 registered, pipe powered on -- WindowServer composites on this GPU");
+}
+
+static void nmxArmPhase1(thread_call_param_t p0, thread_call_param_t)
+{
+    NVAccel *a = (NVAccel *)p0;
+    if (!a || a != NVAccel::gAccel) return;
+    IOService *fb = a->fFB;
+    if (!fb) return;
+    if (a->fRegLock) IOLockLock(a->fRegLock);
+    gNvScanout = 1; gNvAperture = 1;
+    nmxSetIopLocked(a);
+    if (a->fMetalPlugin && !a->getProperty("MetalPluginName")) a->setProperty("MetalPluginName", a->fMetalPlugin);
+    if (!a->getProperty("IOGLBundleName")) a->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+    gNvAccelArmed = 1;
+    if (a->fRegLock) IOLockUnlock(a->fRegLock);
+
+    // AGDC: WindowServer asks it for the display pipes (command 0x980) and the link configuration (K5)
+    IOReturn agdc = kIOReturnNotFound;
+    if (OSDictionary *m = IOService::serviceMatching("NMXAGDCLoader")) {
+        // same Auxiliary KC, matched on IOResources: present long before the GPU is up; bounded all the same
+        IOService *ld = IOService::waitForMatchingService(m, 5000000000ull);
+        m->release();
+        if (ld) {
+            const OSSymbol *fn = OSSymbol::withCStringNoCopy("nmxAgdcUp");
+            agdc = fn ? ld->callPlatformFunction(fn, true, a->fPCI, fb, nullptr, nullptr) : kIOReturnNoMemory;
+            OSSafeReleaseNULL(fn);
+            ld->release();
+        }
+    }
+    gNmxPhase1Done = 1;
+    gNmxArmState = agdc == kIOReturnSuccess ? "phase 1 done, waiting for WindowServer to open the display" : "phase 1 done WITHOUT AGDC";
+    a->setProperty("NMXDisplay", gNmxArmState);
+    ALOG("VM display phase 1: gates open, transactions on, Metal plugin named, AGDC 0x%x -- releasing the display hold", agdc);
+
+    // the head stops holding the registry busy: WindowServer goes on and opens it (phase 2). Had it opened the head
+    // already (the hold ran out first), register it now; WindowServer then keeps compositing on the CPU until it
+    // restarts, which the log says.
+    const OSSymbol *ready = OSSymbol::withCStringNoCopy("nmxDisplayReady");
+    if (ready) { fb->callPlatformFunction(ready, false, a, nullptr, nullptr, nullptr); ready->release(); }
+    if (fb->getProperty("NMXVGAFBOpen") == kOSBooleanTrue) {
+        if (a->fRegLock) IOLockLock(a->fRegLock);
+        nmxArmPhase2Locked(a);
+        if (a->fRegLock) IOLockUnlock(a->fRegLock);
+        ALOG("VM display: WindowServer opened the display before the accelerator was ready -- it composites on the CPU "
+             "until it restarts");
+    }
+}
+
+static void nmxVmDisplayPublished(NVAccel *a)
+{
+    if (!gNmxArmCall) gNmxArmCall = thread_call_allocate(nmxArmPhase1, a);
+    if (!gNmxArmCall) { ALOG("VM display: thread_call_allocate FAILED -- not arming"); return; }
+    gNmxArmState = "phase 1 scheduled";
+    thread_call_enter(gNmxArmCall);
+}
+#endif
+
 IOReturn NVAccel::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
     if (fn && p1 && fn->isEqualTo(NVACCEL_SS_FN))
         return nvAccelSurfVram((struct NVRMSurfShareEsc *)p1, (task_t)p2, (unsigned)(uintptr_t)p3);
+#ifdef NMX_ACCEL
+    // NMXVGAFB::open(), on the thread of whoever opened it (WindowServer): phase 2, synchronously
+    if (fn && fn->isEqualTo("nmxHeadOpened")) {
+        if (!gNmxVmDisplay || p1 != fFB) return kIOReturnBadArgument;
+        if (!gNmxPhase1Done) { ALOG("VM display: opened before phase 1 -- registering it when phase 1 runs"); return kIOReturnNotReady; }
+        if (fRegLock) IOLockLock(fRegLock);
+        nmxArmPhase2Locked(this);
+        if (fRegLock) IOLockUnlock(fRegLock);
+        return gNmxPhase2Done ? kIOReturnSuccess : kIOReturnError;
+    }
+#endif
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
 }
 

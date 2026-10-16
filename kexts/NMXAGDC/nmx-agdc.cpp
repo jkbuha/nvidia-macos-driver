@@ -297,13 +297,24 @@ class NMXAGDCLoader : public IOService {
 public:
     virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(NMXAGDCLoader, IOService)
+IOReturn NMXAGDCLoader::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+    if (fn && fn->isEqualTo("nmxAgdcUp")) {
+        gAgdcK5 = 1; gAgdcWant = 1;
+        OSIncrementAtomic(&gAgdcBusy); nvdaAgdcWorkBody(); OSDecrementAtomic(&gAgdcBusy);
+        FBLOG("AGDC: brought up for the VM display -> state %d", gAgdcState);
+        return gAgdcState == 1 ? kIOReturnSuccess : kIOReturnError;
+    }
+    return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+}
 bool NMXAGDCLoader::start(IOService *provider)
 {
     { if (nvrm_driver_off()) return false; }
     if (!IOService::start(provider)) return false;
-    nvdaAgdcInstallSysctl(); FBLOG("loaded; idle until `sysctl debug.nmxfb_agdc=1`"); return true;
+    nvdaAgdcInstallSysctl(); registerService(); FBLOG("loaded; comes up when NMXAccel arms a VM display"); return true;
 }
 void NMXAGDCLoader::stop(IOService *provider)
 {

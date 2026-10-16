@@ -41,6 +41,25 @@ class NMXVGAFB : public IOFramebuffer {
     // CEA-like timing for the one mode, so WindowServer sees 60 Hz (it showed 0.00 Hz without timing information)
     uint32_t fHT = 0, fVT = 0;
     uint64_t fPclk = 0;
+    // the display hold: the registry stays busy from start() until the accelerator has armed this head (phase 1), so
+    // WindowServer, which waits for a quiet registry before it looks for displays, finds it ready to composite on
+    volatile UInt32 fHolding = 0;
+    thread_call_t fHoldCap = nullptr;
+    IOService *fAccel = nullptr;          // the accelerator that armed this head (retained)
+    volatile UInt32 fOpenedOnce = 0;
+    static constexpr uint32_t kHoldCapSec = 20;
+    void releaseHold(const char *why) {
+        if (!OSCompareAndSwap(1, 0, &fHolding)) return;
+        adjustBusy(-1);
+        VFBLOG("display hold released: %s", why);
+    }
+    static void holdCapFire(thread_call_param_t p0, thread_call_param_t) {
+        NMXVGAFB *me = (NMXVGAFB *)p0;
+        if (me->fHolding)
+            VFBLOG("no accelerator armed this display within %u s - WindowServer goes on and composites on the CPU",
+                   kHoldCapSec);
+        me->releaseHold("cap");
+    }
 
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         NMXVGAFB *me = (NMXVGAFB *)p0;
@@ -58,10 +77,21 @@ public:
     void stop(IOService *provider) override;
 
     IOReturn enableController() override { return kIOReturnSuccess; }
-    // NMXAccel registers this head only once IOGraphics has opened it: the display pipe reads state open() sets up
+    // WindowServer opens the framebuffer (its own thread, once the registry is quiet). Only an opened framebuffer can be
+    // registered with the accelerator's display machine (the mode change reads state open() sets up), so the
+    // accelerator registers it here, before open returns: WindowServer then finds this head's display pipe.
     IOReturn open() override {
         IOReturn r = IOFramebuffer::open();
-        if (r == kIOReturnSuccess && opened) setProperty("NMXVGAFBOpen", kOSBooleanTrue);
+        if (r != kIOReturnSuccess || !opened || !OSCompareAndSwap(0, 1, &fOpenedOnce)) return r;
+        setProperty("NMXVGAFBOpen", kOSBooleanTrue);
+        if (IOService *a = fAccel) {
+            const OSSymbol *fn = OSSymbol::withCStringNoCopy("nmxHeadOpened");
+            IOReturn ar = fn ? a->callPlatformFunction(fn, true, this, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+            OSSafeReleaseNULL(fn);
+            VFBLOG("opened; the accelerator registered this head (0x%x)", ar);
+        } else {
+            VFBLOG("opened before an accelerator armed this head: it registers the head when it does");
+        }
         return r;
     }
     // Not the kernel console: with true, IOGraphics moved the text console onto this framebuffer during boot and the
@@ -236,29 +266,24 @@ bool NMXVGAFB::start(IOService *provider)
             fBase + (uint64_t)fRowBytes * fHeight <= m->getPhysicalAddress() + m->getLength()) inBar = true;
     }
     if (!inBar) { VFBLOG("firmware framebuffer 0x%llx is not in this device's BARs", (unsigned long long)fBase); return false; }
-    // The firmware framebuffer (IONDRVFramebuffer, from the system kernel collection, which loads right before this
-    // one) must be gone before this one starts: with both on one device the kernel froze (console and serial stopped at
-    // "IOG flags"), or panicked in a power-change callout. It may not have attached yet, so wait for it (10 s at most).
-    for (int i = 0; i < 50; i++) {
-        IOService *ndrv = nullptr;
-        if (OSIterator *it = pci->getClientIterator()) {
-            while (OSObject *o = it->getNextObject()) {
-                IOService *c = OSDynamicCast(IOService, o);
-                if (c && c != this && c->metaCast("IOFramebuffer") && !c->isInactive()) { ndrv = c; ndrv->retain(); break; }
-            }
-            it->release();
+    // The firmware framebuffer (IONDRVFramebuffer, from the system kernel collection) must be gone before this one
+    // starts: with both on one device the kernel froze (console and serial stopped at "IOG flags"), or panicked in a
+    // power-change callout. Both are in the IOFramebuffer match category, which this driver now holds, so one that has
+    // not attached by now never will: no waiting (the 10 s wait it once had held WindowServer's start for nothing).
+    IOService *ndrv = nullptr;
+    if (OSIterator *it = pci->getClientIterator()) {
+        while (OSObject *o = it->getNextObject()) {
+            IOService *c = OSDynamicCast(IOService, o);
+            if (c && c != this && c->metaCast("IOFramebuffer") && !c->isInactive()) { ndrv = c; ndrv->retain(); break; }
         }
-        if (ndrv) {
-            VFBLOG("start: terminating %s (%s) on this device after %d ms", ndrv->getName(),
-                   ndrv->getMetaClass()->getClassName(), i * 200);
-            bool ok = ndrv->terminate(kIOServiceRequired | kIOServiceSynchronous);
-            VFBLOG("start: terminate %s", ok ? "done" : "FAILED - declining");
-            ndrv->release();
-            if (!ok) return false;
-            break;
-        }
-        if (i == 49) VFBLOG("start: no firmware framebuffer appeared in 10 s - going ahead");
-        else IOSleep(200);
+        it->release();
+    }
+    if (ndrv) {
+        VFBLOG("start: terminating %s (%s) on this device", ndrv->getName(), ndrv->getMetaClass()->getClassName());
+        bool ok = ndrv->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        VFBLOG("start: terminate %s", ok ? "done" : "FAILED - declining");
+        ndrv->release();
+        if (!ok) return false;
     }
     pci->setMemoryEnable(true);
     VFBLOG("start: %ux%u pitch %u at 0x%llx, calling IOFramebuffer::start", fWidth, fHeight, fRowBytes, (unsigned long long)fBase);
@@ -291,12 +316,21 @@ bool NMXVGAFB::start(IOService *provider)
     // power states, and a second registration with two states panicked in a power-change callout (read at 0x120).
     VFBLOG("%ux%u pitch %u at 0x%llx adopted from the firmware%s", fWidth, fHeight, fRowBytes, (unsigned long long)fBase,
            fVblTimer ? ", 60 Hz VBL timer" : ", NO VBL TIMER");
+    if (fSurfMap && (fHoldCap = thread_call_allocate(holdCapFire, this))) {
+        fHolding = 1; adjustBusy(1);
+        uint64_t d; clock_interval_to_deadline(kHoldCapSec, kSecondScale, &d);
+        thread_call_enter_delayed(fHoldCap, d);
+        VFBLOG("display hold: the registry stays busy until the accelerator arms this head (%u s at most)", kHoldCapSec);
+    }
     return true;
 }
 
 void NMXVGAFB::stop(IOService *provider)
 {
     fStopping = true;
+    if (fHoldCap) { thread_call_cancel(fHoldCap); while (!thread_call_free(fHoldCap)) { thread_call_cancel(fHoldCap); IOSleep(5); } fHoldCap = nullptr; }
+    releaseHold("stopping");
+    OSSafeReleaseNULL(fAccel);
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     OSSafeReleaseNULL(fSurfMap);
     IOFramebuffer::stop(provider);
@@ -354,6 +388,14 @@ static IOReturn nmxVramFree(NVRMVramRequest *r)
 // NMXAccel's display pipe asks its heads for their scan-out: a CPU mapping and no GPU address, so frames arrive by copy
 IOReturn NMXVGAFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
+    // NMXAccel armed this head (phase 1): remember it for open(), and let WindowServer go on
+    if (fn && fn->isEqualTo("nmxDisplayReady")) {
+        IOService *a = OSDynamicCast(IOService, (OSObject *)p1);
+        if (!a) return kIOReturnBadArgument;
+        if (!fAccel) { a->retain(); if (!OSCompareAndSwapPtr(nullptr, a, (void *volatile *)&fAccel)) a->release(); }
+        releaseHold("the accelerator armed this head");
+        return kIOReturnSuccess;
+    }
     if (fn && (fn->isEqualTo(NVRM_VRAM_FN_ALLOC) || fn->isEqualTo(NVRM_VRAM_FN_FREE))) {
         NVRMVramRequest *r = (NVRMVramRequest *)p1;
         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
