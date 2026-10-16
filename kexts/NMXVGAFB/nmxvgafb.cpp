@@ -11,6 +11,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IONVRAM.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
@@ -295,9 +296,63 @@ void NMXVGAFB::stop(IOService *provider)
     IOFramebuffer::stop(provider);
 }
 
+/*
+ * "VRAM" for NMXAccel's video resources (WindowServer's display surfaces): IOAcceleratorFamily2 wires each one into
+ * video memory before a display-pipe transaction may present it, and NMXAccel asks the head's framebuffer for that
+ * memory, as NVRMFB grants BAR1 VRAM. A VM display has no VRAM; physically contiguous system memory stands in (the
+ * resource's aperture descriptor is a single physical range, and the pipe copies from the kernel address).
+ */
+static constexpr unsigned long long kVramBudget = 512ull << 20;
+static volatile SInt64 gVramUsed = 0;
+static volatile SInt64 gVramCookie = 0;
+static unsigned gVramLogs = 0;
+
+static IOReturn nmxVramAlloc(NVRMVramRequest *r)
+{
+    const unsigned long long want = (r->size + PAGE_SIZE - 1) & ~(unsigned long long)(PAGE_SIZE - 1);
+    if (!want) return kIOReturnBadArgument;
+    if ((unsigned long long)OSAddAtomic64((SInt64)want, &gVramUsed) + want > kVramBudget) {
+        OSAddAtomic64(-(SInt64)want, &gVramUsed);
+        VFBLOG("nvAllocVram(%llu): REFUSED, budget of %llu bytes spent", want, kVramBudget);
+        return kIOReturnNoSpace;
+    }
+    IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, want, 0x000000FFFFFFF000ull);
+    if (!b) {
+        OSAddAtomic64(-(SInt64)want, &gVramUsed);
+        VFBLOG("nvAllocVram(%llu): no contiguous system memory", want);
+        return kIOReturnNoMemory;
+    }
+    bzero(b->getBytesNoCopy(), want);
+    r->handle = b; r->kva = b->getBytesNoCopy();
+    r->phys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    r->actualSize = want;
+    r->mappedTotal = (unsigned long long)gVramUsed;
+    r->allocationCookie = (unsigned long long)OSAddAtomic64(1, &gVramCookie) + 1;
+    if (gVramLogs < 16) { gVramLogs++;
+        VFBLOG("nvAllocVram(%llu): system memory phys 0x%llx kva %p [%llu of %llu]", want, r->phys, r->kva,
+               r->mappedTotal, kVramBudget); }
+    return kIOReturnSuccess;
+}
+
+static IOReturn nmxVramFree(NVRMVramRequest *r)
+{
+    IOBufferMemoryDescriptor *b = OSDynamicCast(IOBufferMemoryDescriptor, (OSObject *)r->handle);
+    if (!b) return kIOReturnBadArgument;
+    OSAddAtomic64(-(SInt64)b->getLength(), &gVramUsed);
+    b->release();
+    r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
+    return kIOReturnSuccess;
+}
+
 // NMXAccel's display pipe asks its heads for their scan-out: a CPU mapping and no GPU address, so frames arrive by copy
 IOReturn NMXVGAFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
+    if (fn && (fn->isEqualTo(NVRM_VRAM_FN_ALLOC) || fn->isEqualTo(NVRM_VRAM_FN_FREE))) {
+        NVRMVramRequest *r = (NVRMVramRequest *)p1;
+        if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+        return fn->isEqualTo(NVRM_VRAM_FN_ALLOC) ? nmxVramAlloc(r) : nmxVramFree(r);
+    }
     if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
         NVRMVramRequest *r = (NVRMVramRequest *)p1;
         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;

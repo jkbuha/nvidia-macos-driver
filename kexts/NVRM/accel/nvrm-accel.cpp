@@ -42,6 +42,7 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
 #include <IOKit/IODeviceMemory.h>
+#include <kern/thread_call.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
 #include "nvkms-kapi.h"
@@ -942,8 +943,91 @@ void NVDisplayPipe::iopDropSources()
     }
 }
 
+#ifdef NMX_ACCEL
+/*
+ * VM display front buffer. NMXVGAFB's scan-out is plain memory that QEMU shows as it is, so the pipe's copy is the
+ * only way a frame gets there - and a transaction can arrive before the frame is in the surface's memory: the Metal
+ * plugin renders into a private image and copies it out to the IOSurface after the GPU signals, while WindowServer
+ * presents on that signal. A static screen sends no further transaction, so the panel kept an empty frame. Like a
+ * display engine scanning out its front buffer, the last presented surface is copied again at 60 Hz. The mapping
+ * stays valid while it is the front: it sits in one of the pipe's source slots, which only performTransaction
+ * (under gNmxFrontLock) recycles.
+ */
+static IOLock *gNmxFrontLock = nullptr;
+static thread_call_t gNmxFrontTimer = nullptr;
+static struct { const NVDisplayPipe *pipe; const volatile unsigned *src; unsigned w, h, pitch;
+                volatile unsigned *dst; unsigned dpitch; } gNmxFront;
+static SInt64 gCntNmxFrontCopies;
+static int gNmxFrontHz = 60;
+static constexpr unsigned kNmxFrontMaxHz = 240;
+
+static void nmxFrontCopyLocked()
+{
+    if (!gNmxFront.src || !gNmxFront.dst) return;
+    const unsigned words = (((gNmxFront.pitch < gNmxFront.dpitch) ? gNmxFront.pitch : gNmxFront.dpitch) & ~3u) / 4;
+    const unsigned spr = gNmxFront.pitch / 4, dpr = gNmxFront.dpitch / 4;
+    for (unsigned y = 0; y < gNmxFront.h; y++) {
+        const volatile unsigned *sp = gNmxFront.src + (unsigned long)y * spr;
+        volatile unsigned *dp = gNmxFront.dst + (unsigned long)y * dpr;
+        for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
+    }
+    OSAddAtomic64(1, &gCntNmxFrontCopies);
+}
+
+static void nmxFrontArm()
+{
+    const int hz = gNmxFrontHz;
+    if (!gNmxFrontTimer || hz <= 0) return;
+    uint64_t d; clock_interval_to_deadline(1000000u / (unsigned)(hz < (int)kNmxFrontMaxHz ? hz : kNmxFrontMaxHz),
+                                           kMicrosecondScale, &d);
+    thread_call_enter_delayed(gNmxFrontTimer, d);
+}
+
+static void nmxFrontTick(thread_call_param_t, thread_call_param_t)
+{
+    if (!gNmxFrontLock) return;
+    IOLockLock(gNmxFrontLock);
+    nmxFrontCopyLocked();
+    const bool live = gNmxFront.src != nullptr;
+    IOLockUnlock(gNmxFrontLock);
+    if (live) nmxFrontArm();
+}
+
+static void nmxFrontInit()
+{
+    if (!gNmxFrontLock) gNmxFrontLock = IOLockAlloc();
+    if (!gNmxFrontTimer) gNmxFrontTimer = thread_call_allocate(nmxFrontTick, nullptr);
+}
+#endif
+
+IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+{
+#ifdef NMX_ACCEL
+    if (gNmxVmDisplay && gNvIop) {
+        nmxFrontInit();
+        if (gNmxFrontLock) {
+            IOLockLock(gNmxFrontLock);
+            const bool wasLive = gNmxFront.src != nullptr;
+            IOReturn r = performTransactionCopy(txn);
+            const bool live = gNmxFront.src != nullptr;
+            IOLockUnlock(gNmxFrontLock);
+            if (live && !wasLive) nmxFrontArm();
+            return r;
+        }
+    }
+#endif
+    return performTransactionCopy(txn);
+}
+
 void NVDisplayPipe::free()
 {
+#ifdef NMX_ACCEL
+    if (gNmxFrontLock) {
+        IOLockLock(gNmxFrontLock);
+        if (gNmxFront.pipe == this) gNmxFront.src = nullptr;
+        IOLockUnlock(gNmxFrontLock);
+    }
+#endif
     iopDropSources();
     IOAccelLegacyDisplayPipe::free();
 }
@@ -981,7 +1065,7 @@ static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
 static void nvAccelIopHome(IOService *fb, unsigned head);
-IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+IOReturn NVDisplayPipe::performTransactionCopy(IOAccelDisplayPipeTransaction2 *txn)
 {
     if (!gNvIop) return (IOReturn)0xe00002c7;
     if (!txn) NVIOP_FAIL(kIOReturnBadArgument, "performTransaction(NULL)");
@@ -1058,6 +1142,14 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
     }
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
+#ifdef NMX_ACCEL
+    // the copy source of a VM display becomes its front buffer (a resource's memory can go away under us: not those)
+    if (gNmxVmDisplay && gNmxFrontLock) {
+        if (fromRes) gNmxFront.src = nullptr;
+        else { gNmxFront.pipe = this; gNmxFront.src = src; gNmxFront.w = w; gNmxFront.h = h; gNmxFront.pitch = pitch;
+               gNmxFront.dst = (volatile unsigned *)q.kva; gNmxFront.dpitch = q.pitch; }
+    }
+#endif
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
     const SInt64 nh = OSAddAtomic64(1, &gCntIopOkHead[head]);
     unsigned nz = 0, varied = 0; const unsigned first = src[0] & 0xffffffu;
@@ -1183,10 +1275,14 @@ static void nvaccelInstallSysctl(void)
     gSysctlInstalled = true;
 }
 static bool gVmSysctlInstalled = false;
+NVACCEL_CNT(nmxfb_front_copies, gCntNmxFrontCopies, "VM display: front-buffer copies onto the panel");
+SYSCTL_INT(_debug, OID_AUTO, nmxfb_front_hz, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxFrontHz, 0,
+           "VM display: front-buffer copies per second (0 = only on transactions)");
 static void nmxInstallVmSysctls(void)
 {
     if (gVmSysctlInstalled) return;
     gVmSysctlInstalled = true;
+    sysctl_register_oid(&sysctl__debug_nmxfb_front_copies);  sysctl_register_oid(&sysctl__debug_nmxfb_front_hz);
 #else
     sysctl_register_oid(&sysctl__debug_nvaccel_headless);
 #endif
