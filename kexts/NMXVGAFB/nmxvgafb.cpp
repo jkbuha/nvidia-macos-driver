@@ -56,6 +56,7 @@ class NMXVGAFB : public IOFramebuffer {
     uint32_t fNextRes = 16;
     volatile uint32_t fCurRes = 0;        // the resource on scanout 0 (kScanResource or a surface's)
     uint32_t fCurW = 0, fCurH = 0;
+    bool fCurFinal = false;               // the surface on scanout 0 came with NMX_SCANOUT_FINAL: no VBL re-flush
     uint64_t fLastPresent = 0;            // mach time of the last scanoutSurface (a present)
 public:
     // present pacing, read through debug.nmxfb_vtiming: intervals between presents (ms buckets), time in scanoutSurface
@@ -112,7 +113,7 @@ private:
             IOLockLock(me->fScanLock);
             uint64_t sinceNs = 0;
             if (me->fCurRes != kScanResource) absolutetime_to_nanoseconds(now - me->fLastPresent, &sinceNs);
-            const bool flush = sinceNs < kSurfFlushNs;
+            const bool flush = sinceNs < kSurfFlushNs && !(me->fCurRes != kScanResource && me->fCurFinal);
             if (flush) me->fVirtio.flush(me->fCurRes, 0, 0, me->fCurW, me->fCurH);
             if (!flush && me->fFlushing && me->fIdleLogs < 3) {
                 me->fIdleLogs++;
@@ -645,7 +646,11 @@ IOReturn NMXVGAFB::scanoutSurface(NMXScanoutSurface *r)
         }
         fLastPresent = t0;
         if (hit->res != fCurRes && !fVirtio.setScanoutBlob(hit->res, hit->w, hit->h, hit->pitch)) ret = kIOReturnIOError;
-        else { fCurRes = hit->res; fCurW = hit->w; fCurH = hit->h; fVirtio.flush(fCurRes, 0, 0, fCurW, fCurH); }
+        else {
+            fCurRes = hit->res; fCurW = hit->w; fCurH = hit->h;
+            fCurFinal = r->version >= 2 && (r->flags & NMX_SCANOUT_FINAL);
+            fVirtio.flush(fCurRes, 0, 0, fCurW, fCurH);
+        }
     }
     IOLockUnlock(fScanLock);
     uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
