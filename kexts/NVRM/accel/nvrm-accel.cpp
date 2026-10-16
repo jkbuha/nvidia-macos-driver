@@ -60,6 +60,9 @@ static int gNvAccelArmed = 0;
 // a headless GPU hands frames to another GPU's WindowServer through system memory, so IOSurfaces must be copied out.
 static int gNvHeadless = 0;
 #ifdef NMX_ACCEL
+static bool gNmxVmDisplay = false;   // NMXVGAFB (a VM's display) is published: it becomes head 0 of this accelerator
+#endif
+#ifdef NMX_ACCEL
 SYSCTL_INT(_debug, OID_AUTO, nmxaccel_headless, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, &gNvHeadless, 0,
            "1 = AMD/Intel Metal device for apps; frames are copied to the framebuffer WindowServer draws");
 #else
@@ -618,13 +621,21 @@ public:
             ALOG("multi-head: up to %u heads, registration lock %p%s", kNvMaxFB, fRegLock,
                  fRegLock ? "" : " -- NULL: two sysctl writers could interleave a registration");
 #ifdef NMX_ACCEL
-            // AMD/Intel: the Metal device is for apps; WindowServer draws into NMXGPU's framebuffer, and the plugin copies
-            // finished frames into the IOSurfaces it reads (the headless path NVIDIA laptops use)
-            nvaccelInstallSysctl();
-            gNvHeadless = 1;
-            setProperty("NMXAccelHeadless", kOSBooleanTrue);
-            ALOG("AMD/Intel accelerator up: Metal device for apps, frames copied to the framebuffer WindowServer draws");
+            // A VM display (NMXVGAFB on QEMU's virtio-vga/std VGA) is this accelerator's head 0: WindowServer composites
+            // on this GPU and the display pipe copies each frame into that framebuffer, as for NMIntelFB under the
+            // NVIDIA accelerator. Otherwise (AMD/Intel hardware): the Metal device is for apps; WindowServer draws into
+            // NMXGPU's framebuffer, and the plugin copies finished frames into the IOSurfaces it reads.
             OSDictionary *fbm = nullptr;
+            if (OSDictionary *vm = serviceMatching("NMXVGAFB")) {
+                if (OSIterator *it = getMatchingServices(vm)) { gNmxVmDisplay = it->getNextObject() != nullptr; it->release(); }
+                if (gNmxVmDisplay) fbm = vm; else vm->release();
+            }
+            nvaccelInstallSysctl();
+            if (!gNmxVmDisplay) {
+                gNvHeadless = 1;
+                setProperty("NMXAccelHeadless", kOSBooleanTrue);
+                ALOG("AMD/Intel accelerator up: Metal device for apps, frames copied to the framebuffer WindowServer draws");
+            } else ALOG("AMD/Intel accelerator up with a VM display (NMXVGAFB): WindowServer can composite here once armed");
 #else
             OSDictionary *fbm = serviceMatching("NVRMNVDAFramebuffer");
 #endif
@@ -1138,12 +1149,14 @@ static void nvaccelInstallSysctl(void)
 {
     if (gSysctlInstalled) return;
 #ifdef NMX_ACCEL
-    // only this one: the NVIDIA accelerator may be loaded too, and owns the debug.nvaccel* names
     sysctl_register_oid(&sysctl__debug_nmxaccel_headless);
-    gSysctlInstalled = true;
+    // A VM whose display is NMXVGAFB arms this accelerator through the same names the NVIDIA one uses (no NVIDIA
+    // accelerator runs there). Elsewhere only the headless flag is offered: the NVIDIA accelerator may be loaded too.
+    if (!gNmxVmDisplay) { gSysctlInstalled = true; return; }
 #else
-    sysctl_register_oid(&sysctl__debug_nvaccelfb);
     sysctl_register_oid(&sysctl__debug_nvaccel_headless);
+#endif
+    sysctl_register_oid(&sysctl__debug_nvaccelfb);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_refused);
@@ -1173,7 +1186,6 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_heads_piped);
     gSysctlInstalled = true;
     ALOG("sysctl debug.nvaccelfb installed -- `sudo sysctl -w debug.nvaccelfb=1` registers the framebuffer");
-#endif
 }
 
 static inline void nvAccelZero(void *p, unsigned long n)
