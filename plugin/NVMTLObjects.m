@@ -887,6 +887,8 @@ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!r->_surf) return;
     if (!cb->_surfDirty) cb->_surfDirty = [NSMutableSet new];
     [cb->_surfDirty addObject:r];
+    if (!cb->_surfAll) cb->_surfAll = [NSMutableSet new];
+    [cb->_surfAll addObject:r];
 }
 // A texture a kernel writes through a storage binding although NVK cannot make it a storage image - an IOSurface in a
 // pitch-linear layout (ImageIO's RGBA16Unorm HDR / gain-map output), or a format NVK refuses linear storage for. The
@@ -1021,6 +1023,7 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     [t nvmtlSurfaceIn];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
+static int nvmtl_flips_ordered(void);
 static int nvmtl_noseed(void) { static uint64_t next; static int on; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (now >= next) { next = now + 250000000ull; int was = on; on = access("/tmp/nvmtl-noseed", F_OK) == 0;
         if (on && !was) nvlog("G17 EXPERIMENT ON: surface-out writes under a read-only lock, the IOSurface seed does not move");
@@ -1244,6 +1247,7 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
     if (rc || unlocked != kIOReturnSuccess) { nvlog("G13 surface-out: readback FAILED (%ux%u)", r->_i.w, r->_i.h); return NO; }
+
     r->_surfSeed = seed; r->_surfSynced = YES;
     r->_surfGen = r->_vramOn ? r->_surfGen : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_vramOn && !lockopt) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
@@ -4818,7 +4822,26 @@ static int nvmtl_flips_ordered(void) {
     if (ws && !nvmtl_flips_ordered()) [self waitUntilCompleted]; else [self waitUntilScheduled];
     return self.status != MTLCommandBufferStatusError;
 }
-- (void)commit { [self nvmtlSubmitWithEvents]; }
+// Ordered VM-display flips (NMXAccel, debug.nmxfb_blob_ordered): a presented surface goes on the panel once every
+// command buffer committed into it so far has copied its pixels out. At commit each such command buffer takes a new
+// number and sets the surface value NMXPending to it; after its copy-out it sets NMXPublished to it (NVMTLEventSync).
+// A frame can take several command buffers into one surface (WindowServer composites, then CoreDisplay's
+// AccessComplete draws into the same surface), so NMXAccel waits for NMXPublished >= NMXPending.
+static void nvmtl_mark_pending(NVMTLCommandBuffer *cb) {
+    if (!cb->_surfAll.count || !nvmtl_flips_ordered()) return;
+    static _Atomic long long counter;
+    cb->_pubN = ++counter;
+    CFNumberRef num = CFNumberCreate(NULL, kCFNumberLongLongType, &cb->_pubN);
+    if (!num) { cb->_pubN = 0; return; }
+    for (NVMTLTexture *t in cb->_surfAll) if (t->_surf) IOSurfaceSetValue(t->_surf, CFSTR("NMXPending"), num);
+    CFRelease(num);
+}
+void nvmtl_mark_published(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+    if (!cb->_pubN || !t->_surf) return;
+    CFNumberRef num = CFNumberCreate(NULL, kCFNumberLongLongType, &cb->_pubN);
+    if (num) { IOSurfaceSetValue(t->_surf, CFSTR("NMXPublished"), num); CFRelease(num); }
+}
+- (void)commit { nvmtl_mark_pending(self); [self nvmtlSubmitWithEvents]; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }

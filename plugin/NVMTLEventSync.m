@@ -454,7 +454,10 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;
         if (published) {
-            for (NVMTLTexture *texture in part->surfaces) if (![texture nvmtlSurfaceOut]) published = NO;
+            for (NVMTLTexture *texture in part->surfaces) {
+                if (![texture nvmtlSurfaceOut]) published = NO;
+                else nvmtl_mark_published(self, texture->_parent ? texture->_parent : texture);
+            }
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
         if (!published) {

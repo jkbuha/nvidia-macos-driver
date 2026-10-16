@@ -117,6 +117,8 @@ extern id gNVMTLMainDevice;
   NSMutableArray *_scratch;
   NSMutableSet *_resources;
   NSMutableSet *_surfDirty;
+  NSMutableSet *_surfAll;         // every IOSurface-backed texture this command buffer writes (ordered VM-display flips)
+  long long _pubN;                // its NMXPending/NMXPublished number, 0 = none
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;
@@ -313,3 +315,4 @@ extern unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1
 @end
 
 NSDictionary *nvmtl_index_argument_fields(NSArray *fields);
+void nvmtl_mark_published(NVMTLCommandBuffer *cb, NVMTLTexture *t);   // ordered VM-display flips (NVMTLObjects.m)
