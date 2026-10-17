@@ -421,6 +421,9 @@ bool NMXVGAFB::start(IOService *provider)
         uint64_t d; clock_interval_to_deadline(kHoldCapSec, kSecondScale, &d);
         thread_call_enter_delayed(fHoldCap, d);
         VFBLOG("display hold: the registry stays busy until the accelerator arms this head (%u s at most)", kHoldCapSec);
+        // IOFramebuffer::start registered this framebuffer, and NMXAccel arms on that publication: its nmxDisplayReady
+        // can come before the hold above (measured: 13 ms earlier), and the hold then lasted the whole cap
+        if (fAccel) releaseHold("the accelerator armed this head before the hold");
     }
     return true;
 }
