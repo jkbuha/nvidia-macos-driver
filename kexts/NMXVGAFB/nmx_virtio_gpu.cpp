@@ -27,14 +27,14 @@ enum { kDescNext = 1, kDescWrite = 2 };
 static constexpr uint16_t kMaxQ = 64;
 // offsets in the ring buffer: descriptors, avail ring, used ring, then the response buffer; commands have their own
 enum : uint32_t { kOffDesc = 0, kOffAvail = 1024, kOffUsed = 2048, kOffResp = 4096, kRingBytes = 8192 };
-static constexpr uint32_t kCmdMax = 65536, kRespMax = 4096;
+static constexpr uint32_t kCmdMax = 262144, kRespMax = 4096;    // a 16000-entry blob scatter list fits
 
 // ---- GPU device (5.7.6) -------------------------------------------------------------------------------------------
 enum : uint32_t {
     kCmdUpdateCursor = 0x0300, kCmdMoveCursor = 0x0301,
     kCmdGetDisplayInfo = 0x0100, kCmdResourceUnref = 0x0102, kCmdSetScanout = 0x0103, kCmdResourceFlush = 0x0104,
-    kCmdResourceCreateBlob = 0x010c, kCmdSetScanoutBlob = 0x010d,
-    kRespOkNoData = 0x1100, kRespOkDisplayInfo = 0x1101,
+    kCmdGetEdid = 0x010a, kCmdResourceCreateBlob = 0x010c, kCmdSetScanoutBlob = 0x010d,
+    kRespOkNoData = 0x1100, kRespOkDisplayInfo = 0x1101, kRespOkEdid = 0x1104,
 };
 enum : uint32_t { kBlobMemGuest = 1, kFormatB8G8R8X8 = 2, kFlagFence = 1 };
 static constexpr uint16_t kNoVector = 0xffff;
@@ -43,6 +43,8 @@ struct GpuHdr { uint32_t type, flags; uint64_t fenceId; uint32_t ctxId; uint8_t 
 struct GpuRect { uint32_t x, y, w, h; };
 struct GpuDisplayInfo { GpuHdr hdr; struct { GpuRect r; uint32_t enabled, flags; } pmodes[16]; };
 struct GpuResourceUnref { GpuHdr hdr; uint32_t resourceId, pad; };
+struct GpuGetEdid { GpuHdr hdr; uint32_t scanout, pad; };
+struct GpuRespEdid { GpuHdr hdr; uint32_t size, pad; uint8_t edid[1024]; };
 struct GpuSetScanout { GpuHdr hdr; GpuRect r; uint32_t scanoutId, resourceId; };
 struct GpuResourceFlush { GpuHdr hdr; GpuRect r; uint32_t resourceId, pad; };
 struct GpuMemEntry { uint64_t addr; uint32_t length, pad; };
@@ -335,34 +337,54 @@ void NMXVirtioGPU::reset()
 
 uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint32_t respLen, uint64_t *doneAt)
 {
-    if (!fReady || cmdLen > kCmdMax || respLen > kRespMax) return 0;
+    Cmd c = { cmd, cmdLen, resp, respLen, 0 };
+    return submitBatch(&c, 1, doneAt);
+}
+
+// command i at fCmdKva + i * kCmd1Off, its response at kOffResp + i * kResp1Off; descriptors 2i and 2i + 1
+static constexpr uint32_t kCmd1Off = kCmdMax - 4096, kResp1Off = 2048;
+
+uint32_t NMXVirtioGPU::submitBatch(Cmd *c, unsigned n, uint64_t *doneAt)
+{
+    if (!fReady || n < 1 || n > 2) return 0;
+    for (unsigned i = 0; i < n; i++)
+        if (c[i].len > (n == 1 ? kCmdMax : i ? 4096 : kCmd1Off) || c[i].respLen > (n == 1 ? kRespMax : kResp1Off)) return 0;
     IOLockLock(fLock);
-    if (cmd != fCmdKva) memcpy(fCmdKva, cmd, cmdLen);
-    bzero(fRingKva + kOffResp, respLen);
     VqDesc *d = (VqDesc *)(fRingKva + kOffDesc);
-    d[0] = { fCmdPhys, cmdLen, kDescNext, 1 };
-    d[1] = { fRingPhys + kOffResp, respLen, kDescWrite, 0 };
     volatile uint16_t *avail = (volatile uint16_t *)(fRingKva + kOffAvail);   // flags, idx, ring[]
-    avail[2 + (fAvailIdx % fQSize)] = 0;
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t *ca = fCmdKva + i * kCmd1Off;
+        if (c[i].cmd != ca) memcpy(ca, c[i].cmd, c[i].len);
+        bzero(fRingKva + kOffResp + i * kResp1Off, c[i].respLen);
+        d[2 * i] = { fCmdPhys + i * kCmd1Off, c[i].len, kDescNext, (uint16_t)(2 * i + 1) };
+        d[2 * i + 1] = { fRingPhys + kOffResp + i * kResp1Off, c[i].respLen, kDescWrite, 0 };
+        avail[2 + ((fAvailIdx + i) % fQSize)] = (uint16_t)(2 * i);
+    }
     mb();
-    avail[1] = ++fAvailIdx;
+    fAvailIdx = (uint16_t)(fAvailIdx + n);
+    avail[1] = fAvailIdx;
     mb();
     *fNotify = 0;
     volatile uint16_t *used = (volatile uint16_t *)(fRingKva + kOffUsed);     // flags, idx, ring[]
-    uint32_t type = 0;
+    const uint16_t want = (uint16_t)(fUsedSeen + n);
     const uint64_t t0 = mach_absolute_time();
     uint64_t done = 0;
+    bool answered = false;
     // up to 1 s: the host's GL display can take a frame or two to take a new scanout
     uint64_t deadline; clock_interval_to_deadline(1, kSecondScale, &deadline);
     for (;;) {
         mb();
-        if (used[1] != fUsedSeen) {
-            fUsedSeen = used[1];
-            if (resp) memcpy(resp, fRingKva + kOffResp, respLen);
-            type = ((GpuHdr *)(fRingKva + kOffResp))->type;
-            // the interrupt's time when it is this answer's (it came after the command went out)
+        if (used[1] == want) {
+            fUsedSeen = want;
+            for (unsigned i = 0; i < n; i++) {
+                const uint8_t *ra = fRingKva + kOffResp + i * kResp1Off;
+                if (c[i].resp) memcpy(c[i].resp, ra, c[i].respLen);
+                c[i].type = ((const GpuHdr *)ra)->type;
+            }
+            // the interrupt's time when it is this answer's (it came after the commands went out)
             const uint64_t at = fIrqAt;
             done = fIrqOn && at >= t0 ? at : mach_absolute_time();
+            answered = true;
             break;
         }
         if (mach_absolute_time() >= deadline) break;
@@ -370,18 +392,19 @@ uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint
         else IODelay(10);
     }
     if (doneAt) *doneAt = done;
-    fCommands++;
+    fCommands += n;
     {
-        const GpuHdr *h = (const GpuHdr *)fCmdKva;
+        const GpuHdr *h = (const GpuHdr *)(fCmdKva + (n - 1) * kCmd1Off);
         Timing &tm = fTiming[h->type == kCmdResourceFlush ? (h->flags & kFlagFence ? 3 : 0) : h->type == kCmdSetScanoutBlob ? 1 : 2];
         uint64_t ns = 0; absolutetime_to_nanoseconds((done ? done : mach_absolute_time()) - t0, &ns);
         tm.n++; tm.totalNs += ns; if (ns > tm.maxNs) tm.maxNs = ns;
     }
-    if (!type) {
+    const uint32_t type = answered ? c[n - 1].type : 0;
+    if (!answered) {
         fFailures++;
-        // the device still owns descriptors 0 and 1: no further command is safe
+        // the device still owns the descriptors: no further command is safe
         fReady = false;
-        VGLOG("command 0x%x timed out; virtio-gpu disabled", ((const GpuHdr *)cmd)->type);
+        VGLOG("command 0x%x timed out; virtio-gpu disabled", ((const GpuHdr *)c[0].cmd)->type);
     }
     IOLockUnlock(fLock);
     return type;
@@ -403,6 +426,18 @@ bool NMXVirtioGPU::displayInfo(uint32_t *w, uint32_t *h, bool *enabled)
     if (submit(&c, sizeof c, &r, sizeof r) != kRespOkDisplayInfo) return false;
     *w = r.pmodes[0].r.w; *h = r.pmodes[0].r.h; *enabled = r.pmodes[0].enabled != 0;
     return true;
+}
+
+bool NMXVirtioGPU::edid(uint8_t *buf, uint32_t cap, uint32_t *len)
+{
+    if (!fEdid) return false;
+    GpuGetEdid c = {}; c.hdr.type = kCmdGetEdid; c.scanout = 0;
+    GpuRespEdid *r = (GpuRespEdid *)IOMalloc(sizeof(GpuRespEdid));
+    if (!r) return false;
+    bool ok = submit(&c, sizeof c, r, sizeof *r) == kRespOkEdid && r->size >= 128 && r->size <= sizeof r->edid;
+    if (ok) { *len = r->size < cap ? r->size : cap; memcpy(buf, r->edid, *len); }
+    IOFree(r, sizeof(GpuRespEdid));
+    return ok;
 }
 
 bool NMXVirtioGPU::createBlob(uint32_t resourceId, uint64_t phys, uint64_t size)
@@ -437,6 +472,27 @@ bool NMXVirtioGPU::unrefResource(uint32_t resourceId)
 {
     GpuResourceUnref c = {}; c.hdr.type = kCmdResourceUnref; c.resourceId = resourceId;
     return submitNoData(&c, sizeof c, "RESOURCE_UNREF");
+}
+
+bool NMXVirtioGPU::flipShown(uint32_t resourceId, uint32_t w, uint32_t h, uint32_t stride, uint64_t *shownAt)
+{
+    GpuSetScanoutBlob ss = {};
+    ss.hdr.type = kCmdSetScanoutBlob;
+    ss.r = { 0, 0, w, h };
+    ss.scanoutId = 0; ss.resourceId = resourceId; ss.width = w; ss.height = h; ss.format = kFormatB8G8R8X8;
+    ss.strides[0] = stride;
+    GpuResourceFlush fl = {};
+    fl.hdr.type = kCmdResourceFlush; fl.hdr.flags = kFlagFence; fl.r = { 0, 0, w, h }; fl.resourceId = resourceId;
+    IOLockLock(fLock); fl.hdr.fenceId = ++fFenceId; IOLockUnlock(fLock);
+    GpuHdr r0, r1;
+    Cmd c[2] = { { &ss, sizeof ss, &r0, sizeof r0, 0 }, { &fl, sizeof fl, &r1, sizeof r1, 0 } };
+    if (!submitBatch(c, 2, shownAt)) return false;
+    if (c[0].type != kRespOkNoData || c[1].type != kRespOkNoData) {
+        fFailures++;
+        VGLOG("flip: SET_SCANOUT_BLOB 0x%x, RESOURCE_FLUSH (fenced) 0x%x", c[0].type, c[1].type);
+        return false;
+    }
+    return true;
 }
 
 bool NMXVirtioGPU::setScanoutBlob(uint32_t resourceId, uint32_t w, uint32_t h, uint32_t stride)

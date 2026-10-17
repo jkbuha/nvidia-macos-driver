@@ -28,11 +28,13 @@ public:
 
     // scanout 0's preferred size (the host window), 0 x 0 when the host reports none
     bool displayInfo(uint32_t *w, uint32_t *h, bool *enabled);
+    // scanout 0's EDID (VIRTIO_GPU_F_EDID): up to cap bytes into buf, *len the size the host gave
+    bool edid(uint8_t *buf, uint32_t cap, uint32_t *len);
     // a guest-memory blob resource over one physically contiguous range
     bool createBlob(uint32_t resourceId, uint64_t phys, uint64_t size);
     // the same over a scatter list (addr/len pairs, page-aligned); at most kMaxEntries
     struct Range { uint64_t addr; uint32_t len; };
-    static constexpr uint32_t kMaxEntries = 4000;
+    static constexpr uint32_t kMaxEntries = 16000;     // QEMU takes up to 16384 (and the host udmabuf list_limit)
     bool createBlobSG(uint32_t resourceId, const Range *r, uint32_t n, uint64_t size);
     bool unrefResource(uint32_t resourceId);
     // shows the blob on scanout 0 (XRGB8888, little-endian: memory order B G R X)
@@ -45,6 +47,9 @@ public:
     // which with vblank-paced release is once per host refresh, at a fixed phase; a host without it answers at once.
     // *shownAt: mach time of the answer (the interrupt's, when interrupts are on)
     bool flushShown(uint32_t resourceId, uint32_t w, uint32_t h, uint64_t *shownAt);
+    // a flip to another blob: SET_SCANOUT_BLOB and the fenced flush go out together (one notify, one wait), so the
+    // host takes both in one pass instead of the guest waking for the first answer (~1.2 ms, measured)
+    bool flipShown(uint32_t resourceId, uint32_t w, uint32_t h, uint32_t stride, uint64_t *shownAt);
     bool interrupts() const { return fIrqOn; }
     // The cursor queue: the host draws scanout 0's cursor from a 64x64 ARGB32 resource (QEMU's GTK display makes it
     // the window's own pointer). Fire and forget, never sleeps (IOGraphics moves the cursor from contexts that can't);
@@ -105,5 +110,9 @@ private:
     bool cursorSubmit(uint32_t type, uint32_t resourceId, uint32_t hotX, uint32_t hotY, uint32_t x, uint32_t y, bool mustSend);
     // sends cmd and waits for the response; returns the response type (0 on timeout); *doneAt: when it came
     uint32_t submit(const void *cmd, uint32_t cmdLen, void *resp, uint32_t respLen, uint64_t *doneAt = nullptr);
+    // the same for up to two commands at once (the second small); the answers' types go to type[], the result is the
+    // last one's (0 on timeout); *doneAt: when the last answer came
+    struct Cmd { const void *cmd; uint32_t len; void *resp; uint32_t respLen; uint32_t type; };
+    uint32_t submitBatch(Cmd *c, unsigned n, uint64_t *doneAt);
     bool submitNoData(const void *cmd, uint32_t cmdLen, const char *what);
 };
