@@ -51,6 +51,9 @@ public:
     // host takes both in one pass instead of the guest waking for the first answer (~1.2 ms, measured)
     bool flipShown(uint32_t resourceId, uint32_t w, uint32_t h, uint32_t stride, uint64_t *shownAt);
     bool interrupts() const { return fIrqOn; }
+    // VIRTIO_GPU_EVENT_DISPLAY (the host's display configuration changed: QEMU's window was resized) calls cb from
+    // the interrupt's work loop; config changes interrupt on vector 0 too
+    void setDisplayEventHandler(void (*cb)(void *), void *ctx) { fEventCtx = ctx; fEventCb = cb; }
     // The cursor queue: the host draws scanout 0's cursor from a 64x64 ARGB32 resource (QEMU's GTK display makes it
     // the window's own pointer). Fire and forget, never sleeps (IOGraphics moves the cursor from contexts that can't);
     // a move finding the queue full is dropped, an image update is not (it waits for a slot).
@@ -100,6 +103,8 @@ private:
     IOWorkLoop *fWl = nullptr;
     IOFilterInterruptEventSource *fIrq = nullptr;
     bool fIrqOn = false;
+    void (*volatile fEventCb)(void *) = nullptr;
+    void *fEventCtx = nullptr;
     volatile uint64_t fIrqAt = 0, fIrqs = 0;
 
     volatile uint8_t *mapCap(uint8_t bar, uint32_t offset, uint32_t length);
