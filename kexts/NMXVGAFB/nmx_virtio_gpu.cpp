@@ -31,6 +31,7 @@ static constexpr uint32_t kCmdMax = 65536, kRespMax = 4096;
 
 // ---- GPU device (5.7.6) -------------------------------------------------------------------------------------------
 enum : uint32_t {
+    kCmdUpdateCursor = 0x0300, kCmdMoveCursor = 0x0301,
     kCmdGetDisplayInfo = 0x0100, kCmdResourceUnref = 0x0102, kCmdSetScanout = 0x0103, kCmdResourceFlush = 0x0104,
     kCmdResourceCreateBlob = 0x010c, kCmdSetScanoutBlob = 0x010d,
     kRespOkNoData = 0x1100, kRespOkDisplayInfo = 0x1101,
@@ -52,11 +53,18 @@ struct GpuCreateBlob {
 struct GpuSetScanoutBlob {
     GpuHdr hdr; GpuRect r; uint32_t scanoutId, resourceId, width, height, format, pad, strides[4], offsets[4];
 };
+struct GpuUpdateCursor {
+    GpuHdr hdr; struct { uint32_t scanoutId, x, y, pad; } pos; uint32_t resourceId, hotX, hotY, pad;
+};
 #pragma pack(pop)
 static_assert(sizeof(GpuHdr) == 24, "virtio_gpu_ctrl_hdr");
 static_assert(sizeof(GpuDisplayInfo) == 24 + 16 * 24, "virtio_gpu_resp_display_info");
 static_assert(sizeof(GpuCreateBlob) == 24 + 32 + 16, "virtio_gpu_resource_create_blob + one entry");
 static_assert(sizeof(GpuSetScanoutBlob) == 24 + 16 + 24 + 32, "virtio_gpu_set_scanout_blob");
+static_assert(sizeof(GpuUpdateCursor) == 56, "virtio_gpu_update_cursor");
+// cursor queue layout in its buffer: descriptors, avail ring, used ring, command slots
+enum : uint32_t { kCOffDesc = 0, kCOffAvail = 512, kCOffUsed = 1024, kCOffCmd = 2048, kCQMax = 32, kCRingBytes = 4096 };
+static_assert(kCOffCmd + kCQMax * sizeof(GpuUpdateCursor) <= kCRingBytes, "cursor slots fit");
 
 static inline void mb() { __asm__ __volatile__("mfence" ::: "memory"); }
 static inline uint8_t  rd8 (volatile uint8_t *b, uint32_t o) { return *(volatile uint8_t *)(b + o); }
@@ -194,11 +202,12 @@ bool NMXVirtioGPU::init(IOPCIDevice *pci)
     const bool irq = setupIrq();
     if (!setupQueue()) { reset(); return false; }
     if (irq && !fIrqOn) { VGLOG("MSI-X: the device took no vector for the control queue - polling"); teardownIrq(); }
+    if (!setupCursorQueue()) VGLOG("no cursor queue - the cursor stays in software");
     wr8(fCommon, kStatus, kStAck | kStDriver | kStFeaturesOk | kStDriverOk);
     fReady = true;
-    VGLOG("up: device features 0x%llx, using 0x%llx (blob %s, edid %s), control queue %u entries, %s",
+    VGLOG("up: device features 0x%llx, using 0x%llx (blob %s, edid %s), control queue %u entries, %s, cursor queue %u",
           (unsigned long long)have, (unsigned long long)want, fBlob ? "yes" : "NO", fEdid ? "yes" : "no", fQSize,
-          fIrqOn ? "MSI-X" : "polled");
+          fIrqOn ? "MSI-X" : "polled", fCursorQSize);
     return true;
 }
 
@@ -234,6 +243,78 @@ bool NMXVirtioGPU::setupQueue()
     return true;
 }
 
+// queue 1, no interrupt: a slot is free again once the used ring has moved past it
+bool NMXVirtioGPU::setupCursorQueue()
+{
+    wr16(fCommon, kQueueSel, 1);
+    uint16_t max = rd16(fCommon, kQueueSize);
+    if (!max) return false;
+    uint16_t qs = max < kCQMax ? max : (uint16_t)kCQMax;
+    while (qs & (qs - 1)) qs &= (uint16_t)(qs - 1);          // a power of two, as a split ring needs
+    fCursorLock = IOSimpleLockAlloc();
+    fCursorQ = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, kCRingBytes, 0x000000FFFFFFF000ull);
+    if (!fCursorLock || !fCursorQ) {
+        OSSafeReleaseNULL(fCursorQ);
+        if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
+        return false;
+    }
+    fCursorKva = (uint8_t *)fCursorQ->getBytesNoCopy();
+    bzero(fCursorKva, kCRingBytes);
+    fCursorPhys = fCursorQ->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    VqDesc *d = (VqDesc *)(fCursorKva + kCOffDesc);
+    for (uint16_t i = 0; i < qs; i++)
+        d[i] = { fCursorPhys + kCOffCmd + i * sizeof(GpuUpdateCursor), (uint32_t)sizeof(GpuUpdateCursor), 0, 0 };
+    fCursorQSize = qs;
+    fCursorAvail = 0;
+    wr16(fCommon, kQueueSize, qs);
+    wr16(fCommon, kQueueMsix, kNoVector);
+    wr64(fCommon, kQueueDesc, fCursorPhys + kCOffDesc);
+    wr64(fCommon, kQueueDriver, fCursorPhys + kCOffAvail);
+    wr64(fCommon, kQueueDevice, fCursorPhys + kCOffUsed);
+    fCursorNotify = (volatile uint16_t *)(fNotifyBase + (uint32_t)rd16(fCommon, kQueueNotifyOff) * fNotifyMult);
+    wr16(fCommon, kQueueEnable, 1);
+    return true;
+}
+
+bool NMXVirtioGPU::cursorSubmit(uint32_t type, uint32_t resourceId, uint32_t hotX, uint32_t hotY, uint32_t x,
+                                uint32_t y, bool mustSend)
+{
+    if (!fReady || !fCursorQ) return false;
+    volatile uint16_t *avail = (volatile uint16_t *)(fCursorKva + kCOffAvail);
+    volatile uint16_t *used = (volatile uint16_t *)(fCursorKva + kCOffUsed);
+    for (int spin = 0; ; spin++) {
+        IOSimpleLockLock(fCursorLock);
+        mb();
+        if ((uint16_t)(fCursorAvail - used[1]) < fCursorQSize) break;
+        IOSimpleLockUnlock(fCursorLock);
+        // full: the host hasn't caught up; a move is superseded by the next one anyway
+        if (!mustSend || spin >= 1000) { fCursorDropped++; return false; }
+        IODelay(10);
+    }
+    const uint16_t slot = fCursorAvail % fCursorQSize;
+    GpuUpdateCursor *c = (GpuUpdateCursor *)(fCursorKva + kCOffCmd + slot * sizeof(GpuUpdateCursor));
+    bzero(c, sizeof *c);
+    c->hdr.type = type; c->pos.x = x; c->pos.y = y; c->resourceId = resourceId; c->hotX = hotX; c->hotY = hotY;
+    avail[2 + slot] = slot;
+    mb();
+    avail[1] = ++fCursorAvail;
+    mb();
+    *fCursorNotify = 1;
+    IOSimpleLockUnlock(fCursorLock);
+    return true;
+}
+
+bool NMXVirtioGPU::cursorUpdate(uint32_t resourceId, uint32_t hotX, uint32_t hotY, uint32_t x, uint32_t y)
+{
+    return cursorSubmit(kCmdUpdateCursor, resourceId, hotX, hotY, x, y, true);
+}
+
+bool NMXVirtioGPU::cursorMove(uint32_t x, uint32_t y)
+{
+    return cursorSubmit(kCmdMoveCursor, 0, 0, 0, x, y, false);
+}
+
 void NMXVirtioGPU::reset()
 {
     if (fCommon) wr8(fCommon, kStatus, 0);    // QEMU: back to VGA mode
@@ -243,6 +324,9 @@ void NMXVirtioGPU::reset()
     fRingKva = nullptr;
     OSSafeReleaseNULL(fCmd);
     fCmdKva = nullptr;
+    OSSafeReleaseNULL(fCursorQ);
+    fCursorKva = nullptr; fCursorNotify = nullptr; fCursorQSize = 0;
+    if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
     for (auto &m : fBarMap) OSSafeReleaseNULL(m);
     fCommon = fNotifyBase = fIsr = fDevCfg = nullptr;
     fNotify = nullptr;

@@ -61,6 +61,17 @@ class NMXVGAFB : public IOFramebuffer {
     static constexpr uint32_t kScanResource = 1;
     bool fVirtioOn = false;
     bool startVirtio(IOPCIDevice *pci, IOPhysicalAddress vgaBase);
+    // Hardware cursor over virtio-gpu's cursor queue: QEMU's GTK display makes the image the host pointer's shape, so
+    // pointer motion needs no composite and moves at the host's input rate. Two 64x64 ARGB32 blobs: the image, and a
+    // transparent one that stands for "hidden" (GTK ignores a hide with an absolute pointer).
+    static constexpr uint32_t kCursorRes = 2, kCursorHiddenRes = 3, kCursorDim = 64;
+    IOBufferMemoryDescriptor *fCursorBuf = nullptr;   // the image, then the transparent one
+    bool fCursorOn = false, fCursorShown = false, fCursorHaveImage = false;
+    uint32_t fCursorHotX = 0, fCursorHotY = 0;
+    SInt32 fCursorX = 0, fCursorY = 0;
+    uint64_t fCursorImages = 0, fCursorMoves = 0;
+    void startCursor();
+    void cursorShow(bool visible, SInt32 x, SInt32 y);
     // Zero-copy: NMXAccel hands over each presented surface and the scan-out is switched to a blob over the surface's
     // own pages. WindowServer cycles through a few surfaces, so each keeps its blob (its memory prepared) while cached.
     struct SurfBlob { IOMemoryDescriptor *md; uint32_t surfaceId, res, w, h, pitch; uint64_t lastUse; };
@@ -258,8 +269,11 @@ public:
         }
         return IOFramebuffer::setAttribute(attribute, value);
     }
+    IOReturn setCursorImage(void *cursorImage) override;
+    IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
+        if (attribute == kIOHardwareCursorAttribute) { if (value) *value = fCursorOn; return kIOReturnSuccess; }
         return IOFramebuffer::getAttribute(attribute, value);
     }
     IOReturn setAttributeForConnection(IOIndex idx, IOSelect attribute, uintptr_t value) override {
@@ -591,6 +605,8 @@ void NMXVGAFB::stop(IOService *provider)
     if (fVirtio.ready()) fVirtio.reset();
     for (auto &b : fSurf) if (b.md) { b.md->complete(); b.md->release(); b = {}; }
     OSSafeReleaseNULL(fScanBuf);
+    fCursorOn = false;
+    OSSafeReleaseNULL(fCursorBuf);
     if (fScanLock) { IOLockFree(fScanLock); fScanLock = nullptr; }
     IOFramebuffer::stop(provider);
 }
@@ -633,6 +649,7 @@ bool NMXVGAFB::startVirtio(IOPCIDevice *pci, IOPhysicalAddress vgaBase)
         return false;
     }
     fBase = (IOPhysicalAddress)phys;
+    startCursor();
     fScanLock = IOLockAlloc();
     fCurRes = kScanResource; fCurW = fWidth; fCurH = fHeight;
     fVirtioOn = true;
@@ -824,6 +841,83 @@ IOReturn NMXVGAFB::scanoutSurface(NMXScanoutSurface *r)
     fSwitchN++; fSwitchNs += ns; if (ns > fSwitchMaxNs) fSwitchMaxNs = ns;
     if (fSwitchLogs < 8) { fSwitchLogs++; VFBLOG("virtio-gpu: scan-out -> surface 0x%x: 0x%x in %llu us", r->surfaceId, ret, ns / 1000); }
     return ret;
+}
+
+void NMXVGAFB::startCursor()
+{
+    if (!fVirtio.hasCursor()) return;
+    const uint64_t one = (uint64_t)kCursorDim * kCursorDim * 4;
+    fCursorBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous, 2 * one, 0x000000FFFFFFF000ull);
+    if (!fCursorBuf) return;
+    bzero(fCursorBuf->getBytesNoCopy(), 2 * one);
+    const uint64_t phys = fCursorBuf->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    if (!fVirtio.createBlob(kCursorRes, phys, one) || !fVirtio.createBlob(kCursorHiddenRes, phys + one, one)) {
+        VFBLOG("virtio-gpu: no cursor resources - the cursor stays in software");
+        OSSafeReleaseNULL(fCursorBuf);
+        return;
+    }
+    fCursorOn = true;
+    VFBLOG("virtio-gpu: hardware cursor %ux%u ARGB32 on the cursor queue", kCursorDim, kCursorDim);
+}
+
+// the host shows the image (hot spot at x + hot x, y + hot y) or the transparent one
+void NMXVGAFB::cursorShow(bool visible, SInt32 x, SInt32 y)
+{
+    const uint32_t hx = (uint32_t)(x + (SInt32)fCursorHotX), hy = (uint32_t)(y + (SInt32)fCursorHotY);
+    fVirtio.cursorUpdate(visible ? kCursorRes : kCursorHiddenRes, fCursorHotX, fCursorHotY, hx, hy);
+    fCursorShown = visible;
+}
+
+IOReturn NMXVGAFB::setCursorImage(void *cursorImage)
+{
+    if (!fCursorOn) return kIOReturnUnsupported;
+    UInt32 *px = (UInt32 *)fCursorBuf->getBytesNoCopy();
+    IOHardwareCursorDescriptor d; bzero(&d, sizeof d);
+    d.majorVersion = kHardwareCursorDescriptorMajorVersion;
+    d.minorVersion = kHardwareCursorDescriptorMinorVersion;
+    d.width = kCursorDim; d.height = kCursorDim;
+    d.bitDepth = 32;
+    d.supportedSpecialEncodings = kTransparentEncodedPixel;
+    IOHardwareCursorInfo ci; bzero(&ci, sizeof ci);
+    ci.majorVersion = kHardwareCursorInfoMajorVersion;
+    ci.minorVersion = kHardwareCursorInfoMinorVersion;
+    UInt32 *staging = (UInt32 *)IOMalloc(kCursorDim * kCursorDim * 4);
+    if (!staging) return kIOReturnNoMemory;
+    bzero(staging, kCursorDim * kCursorDim * 4);
+    ci.hardwareCursorData = (UInt8 *)staging;
+    if (!convertCursorImage(cursorImage, &d, &ci) || !ci.cursorWidth || ci.cursorWidth > kCursorDim ||
+        !ci.cursorHeight || ci.cursorHeight > kCursorDim) {
+        IOFree(staging, kCursorDim * kCursorDim * 4);
+        // larger than the plane (an enlarged accessibility cursor): IOGraphics draws it in software
+        if (fCursorHaveImage && fCursorShown) cursorShow(false, 0, 0);
+        fCursorHaveImage = false;
+        return kIOReturnUnsupported;
+    }
+    // QEMU's cursor is 64x64 ARGB32 (straight alpha), the image's rows padded out to it
+    for (uint32_t y = 0; y < kCursorDim; y++)
+        for (uint32_t x = 0; x < kCursorDim; x++)
+            px[y * kCursorDim + x] = (y < ci.cursorHeight && x < ci.cursorWidth) ? staging[y * ci.cursorWidth + x] : 0;
+    IOFree(staging, kCursorDim * kCursorDim * 4);
+    __asm__ __volatile__("mfence" ::: "memory");
+    fCursorHotX = ci.cursorHotSpotX; fCursorHotY = ci.cursorHotSpotY;
+    fCursorHaveImage = true;
+    if (++fCursorImages <= 4)
+        VFBLOG("cursor image %llu: %ux%u hot %u,%u", fCursorImages, (unsigned)ci.cursorWidth,
+               (unsigned)ci.cursorHeight, (unsigned)ci.cursorHotSpotX, (unsigned)ci.cursorHotSpotY);
+    // the host copies the image when it takes the update: re-send it even when already shown
+    if (fCursorShown) cursorShow(true, fCursorX, fCursorY);
+    return kIOReturnSuccess;
+}
+
+IOReturn NMXVGAFB::setCursorState(SInt32 x, SInt32 y, bool visible)
+{
+    if (!fCursorOn) return kIOReturnUnsupported;
+    visible = visible && fCursorHaveImage;
+    fCursorX = x; fCursorY = y;
+    if (visible != fCursorShown) cursorShow(visible, x, y);
+    else if (visible) { fCursorMoves++; fVirtio.cursorMove((uint32_t)(x + (SInt32)fCursorHotX), (uint32_t)(y + (SInt32)fCursorHotY)); }
+    return kIOReturnSuccess;
 }
 
 IOReturn NMXVGAFB::snapshot(void *dst, size_t cap, size_t *len)

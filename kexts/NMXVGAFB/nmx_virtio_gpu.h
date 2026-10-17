@@ -46,6 +46,12 @@ public:
     // *shownAt: mach time of the answer (the interrupt's, when interrupts are on)
     bool flushShown(uint32_t resourceId, uint32_t w, uint32_t h, uint64_t *shownAt);
     bool interrupts() const { return fIrqOn; }
+    // The cursor queue: the host draws scanout 0's cursor from a 64x64 ARGB32 resource (QEMU's GTK display makes it
+    // the window's own pointer). Fire and forget, never sleeps (IOGraphics moves the cursor from contexts that can't);
+    // a move finding the queue full is dropped, an image update is not (it waits for a slot).
+    bool hasCursor() const { return fCursorQ != nullptr; }
+    bool cursorUpdate(uint32_t resourceId, uint32_t hotX, uint32_t hotY, uint32_t x, uint32_t y);
+    bool cursorMove(uint32_t x, uint32_t y);
 
     uint64_t commands() const { return fCommands; }
     uint64_t failures() const { return fFailures; }
@@ -69,6 +75,14 @@ private:
     uint64_t fRingPhys = 0;
     uint8_t *fRingKva = nullptr;
     IOBufferMemoryDescriptor *fCmd = nullptr;  // the command area (a blob's scatter list makes it large)
+    // cursor queue: descriptors, rings, then one command slot per descriptor
+    IOBufferMemoryDescriptor *fCursorQ = nullptr;
+    uint8_t *fCursorKva = nullptr;
+    uint64_t fCursorPhys = 0;
+    volatile uint16_t *fCursorNotify = nullptr;
+    uint16_t fCursorQSize = 0, fCursorAvail = 0;
+    IOSimpleLock *fCursorLock = nullptr;
+    uint64_t fCursorDropped = 0;
     uint64_t fCmdPhys = 0;
     uint8_t *fCmdKva = nullptr;
     uint16_t fQSize = 0, fAvailIdx = 0, fUsedSeen = 0;
@@ -87,6 +101,8 @@ private:
     bool setupIrq();
     void teardownIrq();
     bool setupQueue();
+    bool setupCursorQueue();
+    bool cursorSubmit(uint32_t type, uint32_t resourceId, uint32_t hotX, uint32_t hotY, uint32_t x, uint32_t y, bool mustSend);
     // sends cmd and waits for the response; returns the response type (0 on timeout); *doneAt: when it came
     uint32_t submit(const void *cmd, uint32_t cmdLen, void *resp, uint32_t respLen, uint64_t *doneAt = nullptr);
     bool submitNoData(const void *cmd, uint32_t cmdLen, const char *what);
