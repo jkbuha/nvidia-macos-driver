@@ -98,7 +98,7 @@ public:
     TraceEv fTrace[kTrace] = {};
     volatile uint32_t fTraceN = 0;
     void trace(char kind, uint64_t at, uint32_t arg) {
-        const uint32_t i = OSIncrementAtomic((volatile SInt32 *)&fTraceN) % kTrace;
+        const uint32_t i = (uint32_t)OSIncrementAtomic((volatile SInt32 *)&fTraceN) % kTrace;
         fTrace[i] = { at / 1000, arg, kind };
     }
     NMXVirtioGPU &virtio() { return fVirtio; }
