@@ -207,6 +207,7 @@ void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, siz
     X(vkDestroyBuffer) X(vkFreeMemory) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyFramebuffer) X(vkDestroyCommandPool) \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask)
 static int g_dyn3;
+static int g_provoke;   // VK_EXT_provoking_vertex last-vertex mode as EDS3 dynamic state (GL's default convention)
 static int g_tess;
 static int g_indep;
 static int g_a2one;
@@ -235,6 +236,7 @@ static int g_clip;
 static int g_topo_any;
 static PFN_vkCmdSetPolygonModeEXT pvkCmdSetPolygonModeEXT;
 static PFN_vkCmdSetDepthClipEnableEXT pvkCmdSetDepthClipEnableEXT;
+static PFN_vkCmdSetProvokingVertexModeEXT pvkCmdSetProvokingVertexModeEXT;
 static PFN_vkCmdBindVertexBuffers2 pvkCmdBindVertexBuffers2;
 static PFN_vkCreateRenderPass2 pvkCreateRenderPass2;
 static uint32_t g_dsr_depth_modes, g_dsr_stencil_modes, g_dsr_indep, g_dsr_indep_none;
@@ -763,20 +765,20 @@ static int nvmtl_vk_initialize(void)
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, g_qfam, 1, &prio };
 
-    static const char *kWant[14] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
+    static const char *kWant[15] = { "VK_EXT_extended_dynamic_state3", "VK_EXT_depth_clip_enable", "VK_EXT_memory_budget",
                                     "VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations",
                                     "VK_EXT_external_memory_host",
                                     "VK_EXT_image_drm_format_modifier",
                                     "VK_KHR_external_memory_fd",
-                                    "VK_EXT_mutable_descriptor_type", "VK_KHR_cooperative_matrix", "VK_EXT_calibrated_timestamps", "VK_EXT_sample_locations", "VK_KHR_pipeline_executable_properties"  };
-    const char *exts[14]; uint32_t next = 0; int have[14] = {0};
+                                    "VK_EXT_mutable_descriptor_type", "VK_KHR_cooperative_matrix", "VK_EXT_calibrated_timestamps", "VK_EXT_sample_locations", "VK_KHR_pipeline_executable_properties", "VK_EXT_provoking_vertex" };
+    const char *exts[15]; uint32_t next = 0; int have[15] = {0};
     uint32_t na = 0;
     if (pvkEnumerateDeviceExtensionProperties &&
         pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, NULL) == VK_SUCCESS && na) {
         VkExtensionProperties *props = calloc(na, sizeof *props);
         if (props && pvkEnumerateDeviceExtensionProperties(g_pdev, NULL, &na, props) == VK_SUCCESS)
             for (uint32_t i = 0; i < na; i++)
-                for (int w = 0; w < 14; w++)
+                for (int w = 0; w < 15; w++)
                     if (!have[w] && !strcmp(props[i].extensionName, kWant[w])) { have[w] = 1; exts[next++] = kWant[w]; }
         free(props);
     }
@@ -821,6 +823,24 @@ static int nvmtl_vk_initialize(void)
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, g_clip ? (void *)&clipf : (void *)&v11 };
     dyn3.extendedDynamicState3PolygonMode = VK_TRUE;
     if (g_clip) dyn3.extendedDynamicState3DepthClipEnable = VK_TRUE;
+    /* Last-vertex provoking mode, dynamic: GL's default convention. Apple's GL-over-Metal renderer sets it through the
+       encoder SPI setProvokingVertexMode:; a device without it got every triangle's indices rotated by a compute pass
+       before every draw (fixIndexBuffer). */
+    static VkPhysicalDeviceProvokingVertexFeaturesEXT pvf;
+    if (g_dyn3 && have[14]) {
+        PFN_vkGetPhysicalDeviceFeatures2 gpf2p = (PFN_vkGetPhysicalDeviceFeatures2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
+        VkPhysicalDeviceProvokingVertexFeaturesEXT qpv = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT };
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT qd3 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, &qpv };
+        VkPhysicalDeviceFeatures2 qf2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &qd3 };
+        if (gpf2p) gpf2p(g_pdev, &qf2);
+        if (qpv.provokingVertexLast && qd3.extendedDynamicState3ProvokingVertexMode) {
+            pvf = (VkPhysicalDeviceProvokingVertexFeaturesEXT){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT, dyn3.pNext, VK_TRUE, VK_FALSE };
+            dyn3.pNext = &pvf;
+            dyn3.extendedDynamicState3ProvokingVertexMode = VK_TRUE;
+            g_provoke = 1;
+        }
+    }
+    nvlog("vk: last-vertex provoking mode %s", g_provoke ? "dynamic (setProvokingVertexMode:)" : "ABSENT");
     {
         PFN_vkGetPhysicalDeviceFeatures2 gpf2 = (PFN_vkGetPhysicalDeviceFeatures2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
         VkPhysicalDeviceVulkan12Features q12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
@@ -998,6 +1018,10 @@ static int nvmtl_vk_initialize(void)
     if (g_dyn3) {
         pvkCmdSetPolygonModeEXT = (PFN_vkCmdSetPolygonModeEXT)pvkGetDeviceProcAddr(g_dev, "vkCmdSetPolygonModeEXT");
         if (!pvkCmdSetPolygonModeEXT) { nvlog("vk: the extension is enabled but vkCmdSetPolygonModeEXT is missing — fill mode stays static"); g_dyn3 = 0; }
+    }
+    if (g_provoke) {
+        pvkCmdSetProvokingVertexModeEXT = (PFN_vkCmdSetProvokingVertexModeEXT)pvkGetDeviceProcAddr(g_dev, "vkCmdSetProvokingVertexModeEXT");
+        if (!pvkCmdSetProvokingVertexModeEXT) { nvlog("vk: vkCmdSetProvokingVertexModeEXT is missing - first-vertex only"); g_provoke = 0; }
     }
     if (g_clip) {
         pvkCmdSetDepthClipEnableEXT = (PFN_vkCmdSetDepthClipEnableEXT)pvkGetDeviceProcAddr(g_dev, "vkCmdSetDepthClipEnableEXT");
@@ -3768,29 +3792,30 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK };
     VkPipelineDynamicStateCreateInfo dsci = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, NULL, 0,
         hasDepth ? (out->has_stencil ? 16u : 12u) : 9u, dyn };
-    VkDynamicState dyn3s[18];
+    VkDynamicState dyn3s[19];
     if (g_dyn3) {
         uint32_t n3 = 0;
         for (uint32_t i = 0; i < (hasDepth ? (out->has_stencil ? 16u : 12u) : 9u); i++) dyn3s[n3++] = dyn[i];
         dyn3s[n3++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
         if (g_clip) dyn3s[n3++] = VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT;
+        if (g_provoke) dyn3s[n3++] = VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT;
         dsci.pDynamicStates = dyn3s; dsci.dynamicStateCount = n3;
     }
-    VkDynamicState dynv[20];
+    VkDynamicState dynv[21];
     if (out->vin_dyn) {
         uint32_t nv = 0;
         for (uint32_t i = 0; i < dsci.dynamicStateCount; i++) dynv[nv++] = dsci.pDynamicStates[i];
         dynv[nv++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
         dsci.pDynamicStates = dynv; dsci.dynamicStateCount = nv;
     }
-    VkDynamicState dynl[21];
+    VkDynamicState dynl[22];
     if (g_wide) {
         uint32_t nl = 0;
         for (uint32_t i = 0; i < dsci.dynamicStateCount; i++) dynl[nl++] = dsci.pDynamicStates[i];
         dynl[nl++] = VK_DYNAMIC_STATE_LINE_WIDTH;
         dsci.pDynamicStates = dynl; dsci.dynamicStateCount = nl;
     }
-    VkDynamicState dynsample[22];
+    VkDynamicState dynsample[23];
     if (g_sample_locations && samples > 1) {
         for (uint32_t i = 0; i < dsci.dynamicStateCount; ++i) dynsample[i] = dsci.pDynamicStates[i];
         dynsample[dsci.dynamicStateCount++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
@@ -4952,7 +4977,12 @@ void nvmtl_vk_cmd_draw(nvk_cmdbuf *c, uint32_t first, uint32_t count, uint32_t i
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h)
 { VkRect2D r = { { x, y }, { w, h } }; pvkCmdSetScissor(c->cb, 0, 1, &r); }
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) { pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe); }
-int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
+int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) { return nvmtl_vk_cmd_set_topology_restart(c, mtlType, 0); }
+/* restart: 0 Metal's rule (strips restart at the all-ones index, lists never), 1 off, 2 on for strips. 1 and 2 come from
+   the encoder SPI setPrimitiveRestartEnabled:[index:], which Apple's GL-over-Metal calls to carry GL's restart state;
+   without it that renderer rewrote every index buffer with a compute pass before each draw (fixIndexBuffer). Lists stay
+   without restart: list restart needs primitiveTopologyListRestart, and GL apps don't restart lists. */
+int nvmtl_vk_cmd_set_topology_restart(nvk_cmdbuf *c, unsigned mtlType, int restart) {
     static const VkPrimitiveTopology map[5] = { VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
         VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP };
     if (c->nobind) return 0;
@@ -4960,7 +4990,8 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
     if (mtlType < 3 && !g_topo_any) { static int said2; if (said2++ < 4) nvlog("G14 draw: point/line primitives need "
         "dynamicPrimitiveTopologyUnrestricted, which this device does not report — NOT drawn (was: rasterised as triangles)"); return -1; }
     pvkCmdSetPrimitiveTopology(c->cb, map[mtlType]);
-    pvkCmdSetPrimitiveRestartEnable(c->cb, (mtlType == 2 || mtlType == 4) ? VK_TRUE : VK_FALSE);
+    const int strip = mtlType == 2 || mtlType == 4;
+    pvkCmdSetPrimitiveRestartEnable(c->cb, strip && restart != 1 ? VK_TRUE : VK_FALSE);
     if (mtlType != 3) { static int told[5]; if (!told[mtlType]++) nvlog("G14 first draw of MTLPrimitiveType %u in this process", mtlType); }
     return 0;
 }
@@ -6302,6 +6333,13 @@ int nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void
 }
 
 int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }
+int nvmtl_vk_have_provoking_last(void) { return g_provoke; }
+int nvmtl_vk_cmd_set_provoking(nvk_cmdbuf *c, int last)
+{
+    if (!g_provoke) return last ? -1 : 0;
+    pvkCmdSetProvokingVertexModeEXT(c->cb, last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+    return 0;
+}
 int nvmtl_vk_cmd_set_polygon_mode(nvk_cmdbuf *c, int line)
 {
     if (!g_dyn3 || !pvkCmdSetPolygonModeEXT) return -1;

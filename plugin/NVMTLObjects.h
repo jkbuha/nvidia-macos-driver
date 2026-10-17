@@ -268,6 +268,7 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 NSUInteger nvmtl_air_max_tg(NVMTLFunction *fn);
 @interface NVMTLRenderCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLRenderCommandEncoder () { @public uint32_t _vstride[NVMTL_NVIN]; uint32_t _vstrideSet; } @end
+@interface NVMTLRenderCommandEncoder () { @public int _prMode; NSUInteger _prIndex; } @end   // primitive restart SPI: 0 Metal's rule, 1 off, 2 on
 @interface NVMTLComputeCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLBlitCommandEncoder () { @public NSString *_label; } @end
 @interface NVMTLAccelerationStructureCommandEncoder () { @public NSString *_label; } @end

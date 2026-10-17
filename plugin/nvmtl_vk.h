@@ -128,6 +128,9 @@ int  nvmtl_vk_cmd_clear_image(nvk_cmdbuf *c, nvk_image *img, const float clear[4
 void nvmtl_vk_cmd_set_scissor(nvk_cmdbuf *c, int32_t x, int32_t y, uint32_t w, uint32_t h);
 void nvmtl_vk_cmd_set_cull(nvk_cmdbuf *c, int mode);
 int  nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType);
+int  nvmtl_vk_cmd_set_topology_restart(nvk_cmdbuf *c, unsigned mtlType, int restart);
+int  nvmtl_vk_have_provoking_last(void);
+int  nvmtl_vk_cmd_set_provoking(nvk_cmdbuf *c, int last);
 void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance);
 #define NVMTL_NQUERY 128

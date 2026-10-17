@@ -2934,7 +2934,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+    if (nvmtl_vk_cmd_set_topology_restart(&_cb->_c, (unsigned)type, _prMode)) return;
     if ([self nvmtlVertexInputs]) return;
     nvtrace("  direct start %lu count %lu instances %lu", (unsigned long)start, (unsigned long)count, (unsigned long)instances);
     nvmtl_vk_cmd_draw(&_cb->_c, (uint32_t)start, (uint32_t)count, (uint32_t)instances, (uint32_t)baseInstance);
@@ -3190,7 +3190,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+    if (nvmtl_vk_cmd_set_topology_restart(&_cb->_c, (unsigned)type, _prMode)) return;
     if ([self nvmtlVertexInputs]) return;
     nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
     nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
@@ -3207,6 +3207,20 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
                   instanceCount:1 baseVertex:0 baseInstance:0];
 }
 
+// Apple's GL-over-Metal renderer carries GL's primitive restart state through this AGX SPI (types v20@0:8c16 and
+// v28@0:8c16Q20 in AGXMetalG13X); answered, it stops rewriting index buffers on the GPU before every draw. Vulkan
+// restarts only at the all-ones index of the bound index type, GL's usual (and GL 4.3's fixed) restart index.
+// AGX SPI (v24@0:8Q16): Apple's GL renderer passes GL's provoking-vertex convention, non-zero for last-vertex (GL's
+// default). Answered only where the device has last-vertex mode; the renderer then stops rotating indices per draw.
+- (void)setProvokingVertexMode:(NSUInteger)mode {
+    if (nvmtl_vk_cmd_set_provoking(&_cb->_c, mode != 0)) { static int said; if (!said++) nvlog("setProvokingVertexMode:%lu - no last-vertex mode on this device, flat varyings take the first vertex", (unsigned long)mode); }
+}
+- (void)setPrimitiveRestartEnabled:(BOOL)on { _prMode = on ? 2 : 1; _prIndex = ~(NSUInteger)0; }
+- (void)setPrimitiveRestartEnabled:(BOOL)on index:(NSUInteger)index {
+    if (on && index != 0xFFFF && index != 0xFFFFFFFFu && index != ~(NSUInteger)0) {
+        static int said; if (said++ < 4) nvlog("primitive restart index 0x%lx is not all-ones: strips restart at the all-ones index only", (unsigned long)index); }
+    _prMode = on ? 2 : 1; _prIndex = index;
+}
 - (void)setStencilReferenceValue:(uint32_t)ref { nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, ref, ref); _hasRef = YES; }
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, f, b); _hasRef = YES; }
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp { nvmtl_vk_cmd_set_depth_bias(&_cb->_c, bias, slope, clamp); }
@@ -3305,7 +3319,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+    if (nvmtl_vk_cmd_set_topology_restart(&_cb->_c, (unsigned)type, _prMode)) return;
     if ([self nvmtlVertexInputs]) return;
     nvmtl_vk_cmd_draw_indirect(&_cb->_c, &nb->_b, off);
 }
@@ -3319,7 +3333,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+    if (nvmtl_vk_cmd_set_topology_restart(&_cb->_c, (unsigned)type, _prMode)) return;
     if ([self nvmtlVertexInputs]) return;
     nvmtl_vk_cmd_draw_indexed_indirect(&_cb->_c, &ni->_b, ioff, it == MTLIndexTypeUInt32, &nb->_b, off);
 }
@@ -4737,6 +4751,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     nvmtl_vk_cmd_set_line_width(&_c, 1.0f);
     (void)nvmtl_vk_cmd_set_polygon_mode(&_c, 0);
     (void)nvmtl_vk_cmd_set_depth_clip(&_c, 1);
+    (void)nvmtl_vk_cmd_set_provoking(&_c, 0);
     e->_visBuf = (NVMTLBuffer *)d.visibilityResultBuffer;
     MTLClearColor cc = d.colorAttachments[0].clearColor;
     e->_clear[0] = (float)cc.red; e->_clear[1] = (float)cc.green; e->_clear[2] = (float)cc.blue; e->_clear[3] = (float)cc.alpha;
