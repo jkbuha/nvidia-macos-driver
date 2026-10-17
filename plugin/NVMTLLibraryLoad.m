@@ -781,7 +781,16 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage, 
         else {
             gSpvMiss++;
             if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
-                nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err); if (error) *error = @(err); return nil;
+                nvlog("library: translate %s (%s) FAILED: %s", name.UTF8String, stage.UTF8String, err);
+                /* the failing input for the host-side translator (cargo run -- <file> <stage>): written while the
+                   directory /tmp/nvmtl-xlate-fail exists, named after the cache key */
+                if (spvp && access("/tmp/nvmtl-xlate-fail", W_OK) == 0) {
+                    NSString *f = [NSString stringWithFormat:@"/tmp/nvmtl-xlate-fail/%@-%@.ll",
+                                   spvp.lastPathComponent.stringByDeletingPathExtension, stage];
+                    [ll writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+                    nvlog("library: failing input saved as %s", f.UTF8String);
+                }
+                if (error) *error = @(err); return nil;
             }
             spvData = [NSData dataWithBytes:spv length:spvn];
             { NSError *werr = nil;
