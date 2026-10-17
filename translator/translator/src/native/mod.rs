@@ -4,6 +4,7 @@ mod cfg;
 #[cfg(test)]
 mod cfg_testkit;
 mod constfold;
+mod const_selector;
 mod atomicrmw_text;
 mod diagnostics;
 mod dynamic_memcpy;
@@ -34,6 +35,9 @@ use crate::spirv_module::Instruction;
 use crate::spirv_module::Module;
 use crate::spirv_module::Operand;
 pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
+    if let std::borrow::Cow::Owned(specialized) = const_selector::specialize_constant_selector_calls(san_ll) {
+        return std::borrow::Cow::Owned(lower_air_text_owned(specialized));
+    }
     let lowered = match cl_constant::lower_cl_constant_args(san_ll) {
         std::borrow::Cow::Borrowed(borrowed) => async_copy::lower_simdgroup_async_copy(borrowed),
         std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(async_copy::lower_simdgroup_async_copy_owned(owned)),
@@ -62,6 +66,10 @@ pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
+    let san_ll = match const_selector::specialize_constant_selector_calls(&san_ll) {
+        std::borrow::Cow::Borrowed(_) => san_ll,
+        std::borrow::Cow::Owned(specialized) => specialized,
+    };
     let lowered = atomicrmw_text::lower_raw_atomicrmw_owned(dynamic_memcpy::lower_dynamic_length_memcpy_owned(
         async_copy::lower_simdgroup_async_copy_owned(match cl_constant::lower_cl_constant_args(&san_ll) {
             std::borrow::Cow::Borrowed(_) => san_ll,
