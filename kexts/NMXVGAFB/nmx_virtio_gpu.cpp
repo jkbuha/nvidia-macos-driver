@@ -358,6 +358,16 @@ uint32_t NMXVirtioGPU::submitBatch(Cmd *c, unsigned n, uint64_t *doneAt)
     for (unsigned i = 0; i < n; i++)
         if (c[i].len > (n == 1 ? kCmdMax : i ? 4096 : kCmd1Off) || c[i].respLen > (n == 1 ? kRespMax : kResp1Off)) return 0;
     IOLockLock(fLock);
+    // One batch at a time: the wait below drops fLock, and a second submitter (the display event's GET_DISPLAY_INFO
+    // during a flip) rewrote command 0 while the host had yet to read it - the flip's SET_SCANOUT_BLOB never arrived,
+    // the used index ran out of step and every later command waited for good.
+    if (fInFlight && fReady && fWaitLogs < 4) {
+        fWaitLogs++;
+        VGLOG("command 0x%x waits for the batch in flight", ((const GpuHdr *)c[0].cmd)->type);
+    }
+    while (fInFlight && fReady) IOLockSleep(fLock, &fInFlight, THREAD_UNINT);
+    if (!fReady) { IOLockUnlock(fLock); return 0; }
+    fInFlight = true;
     VqDesc *d = (VqDesc *)(fRingKva + kOffDesc);
     volatile uint16_t *avail = (volatile uint16_t *)(fRingKva + kOffAvail);   // flags, idx, ring[]
     for (unsigned i = 0; i < n; i++) {
@@ -427,6 +437,8 @@ uint32_t NMXVirtioGPU::submitBatch(Cmd *c, unsigned n, uint64_t *doneAt)
         fReady = false;
         VGLOG("command 0x%x timed out; virtio-gpu disabled", ((const GpuHdr *)c[0].cmd)->type);
     }
+    fInFlight = false;
+    IOLockWakeup(fLock, &fInFlight, false);
     IOLockUnlock(fLock);
     return type;
 }

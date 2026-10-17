@@ -95,6 +95,8 @@ private:
     uint8_t *fCmdKva = nullptr;
     uint16_t fQSize = 0, fAvailIdx = 0, fUsedSeen = 0;
     IOLock *fLock = nullptr;
+    bool fInFlight = false;               // a batch owns the descriptors and buffers until it is answered
+    unsigned fWaitLogs = 0;
     bool fReady = false, fBlob = false, fEdid = false;
     uint64_t fCommands = 0, fFailures = 0, fFenceId = 0;
     Timing fTiming[kTimings] = {};
