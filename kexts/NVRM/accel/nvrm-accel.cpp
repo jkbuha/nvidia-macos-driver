@@ -505,8 +505,29 @@ public:
         return nullptr;
     }
     IOService *fNVRM = nullptr;
+    IOService *fNMXGPU = nullptr;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            IOUserClient **handler) APPLE_KEXT_OVERRIDE {
+#ifdef NMX_ACCEL
+        // 'NMXD' is NMXGPU's DRM client (one open of the render node). Sandboxed apps and WebKit's GPU process can't
+        // read /dev/dri, and may only open user clients whose provider is an IOAccelerator (system-graphics:
+        // iokit-connection "IOAccelerator"; measured: the same client attached to NMXGPU is denied), so it is made
+        // here, from NMXGPU's class, and attached to the accelerator. It opens the render node itself in start().
+        if (type == 'NMXD') {
+            if (!fNMXGPU) {
+                OSDictionary *m = serviceMatching("NMXGPU");
+                if (m) { fNMXGPU = waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); }
+            }
+            if (!fNMXGPU) { ALOG("newUserClient NMXD: no NMXGPU service"); return kIOReturnNotAttached; }
+            OSObject *o = OSMetaClass::allocClassWithName("IOAccelNMXDRMClient");
+            IOUserClient *c = OSDynamicCast(IOUserClient, o);
+            if (!c) { if (o) o->release(); ALOG("newUserClient NMXD: NMXGPU has no IOAccelNMXDRMClient"); return kIOReturnUnsupported; }
+            if (!c->initWithTask(owningTask, securityID, type) || !c->attach(this)) { c->release(); return kIOReturnNoResources; }
+            if (!c->start(this)) { c->detach(this); c->release(); return kIOReturnNotReady; }
+            *handler = c;
+            return kIOReturnSuccess;
+        }
+#endif
         if ((type & 0xFFFF0000u) != 0x4E560000u) {
             IOReturn fr = IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, handler);
             if (fUcLogged < 40) { fUcLogged++;
