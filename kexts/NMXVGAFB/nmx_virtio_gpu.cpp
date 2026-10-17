@@ -35,7 +35,8 @@ enum : uint32_t {
     kCmdResourceCreateBlob = 0x010c, kCmdSetScanoutBlob = 0x010d,
     kRespOkNoData = 0x1100, kRespOkDisplayInfo = 0x1101,
 };
-enum : uint32_t { kBlobMemGuest = 1, kFormatB8G8R8X8 = 2 };
+enum : uint32_t { kBlobMemGuest = 1, kFormatB8G8R8X8 = 2, kFlagFence = 1 };
+static constexpr uint16_t kNoVector = 0xffff;
 #pragma pack(push, 1)
 struct GpuHdr { uint32_t type, flags; uint64_t fenceId; uint32_t ctxId; uint8_t ringIdx, pad[3]; };
 struct GpuRect { uint32_t x, y, w, h; };
@@ -65,6 +66,78 @@ static inline void wr8 (volatile uint8_t *b, uint32_t o, uint8_t v)  { *(volatil
 static inline void wr16(volatile uint8_t *b, uint32_t o, uint16_t v) { *(volatile uint16_t *)(b + o) = v; }
 static inline void wr32(volatile uint8_t *b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
 static inline void wr64(volatile uint8_t *b, uint32_t o, uint64_t v) { wr32(b, o, (uint32_t)v); wr32(b, o + 4, (uint32_t)(v >> 32)); }
+
+// ---- interrupt -----------------------------------------------------------------------------------------------------
+// the event source's owner: IOKit calls back an OSObject, this one forwards to the transport
+class NMXVirtioGPUIrq : public OSObject {
+    OSDeclareDefaultStructors(NMXVirtioGPUIrq)
+public:
+    NMXVirtioGPU *gpu = nullptr;
+    bool init() override { return OSObject::init(); }
+    static bool filter(OSObject *o, IOFilterInterruptEventSource *) { ((NMXVirtioGPUIrq *)o)->gpu->irqFilter(); return true; }
+    static void action(OSObject *o, IOInterruptEventSource *, int) { ((NMXVirtioGPUIrq *)o)->gpu->irqAction(); }
+};
+OSDefineMetaClassAndStructors(NMXVirtioGPUIrq, OSObject)
+
+// primary interrupt context: only the time (a message-signalled interrupt needs no ISR read or acknowledge)
+void NMXVirtioGPU::irqFilter()
+{
+    fIrqAt = mach_absolute_time();
+    fIrqs++;
+}
+
+// the work loop: wake the submitter, which sleeps on fLock until the used ring moves
+void NMXVirtioGPU::irqAction()
+{
+    if (!fLock) return;
+    IOLockLock(fLock);
+    IOLockWakeup(fLock, this, false);
+    IOLockUnlock(fLock);
+}
+
+// one MSI-X vector on a work loop of our own; false leaves the transport polling
+bool NMXVirtioGPU::setupIrq()
+{
+    if (!fPci->findPCICapability(kIOPCIMSIXCapability)) { VGLOG("no MSI-X capability - polling"); return false; }
+    int index = -1;
+    for (int pass = 0; pass < 2 && index < 0; pass++) {
+        if (pass) {
+            IOReturn r = fPci->configureInterrupts(kIOInterruptTypePCIMessagedX, 1, 1);
+            if (r != kIOReturnSuccess) { VGLOG("MSI-X: configureInterrupts 0x%x - polling", r); return false; }
+        }
+        for (int i = 0; ; i++) {
+            int type = 0;
+            if (fPci->getInterruptType(i, &type) != kIOReturnSuccess) break;
+            if (type & (kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX)) { index = i; break; }
+        }
+    }
+    if (index < 0) { VGLOG("MSI-X: no message-signalled interrupt source - polling"); return false; }
+    fIrqOwner = OSTypeAlloc(NMXVirtioGPUIrq);
+    if (!fIrqOwner || !fIrqOwner->init()) { OSSafeReleaseNULL(fIrqOwner); return false; }
+    fIrqOwner->gpu = this;
+    fWl = IOWorkLoop::workLoop();
+    fIrq = fWl ? IOFilterInterruptEventSource::filterInterruptEventSource(fIrqOwner, &NMXVirtioGPUIrq::action,
+                                                                          &NMXVirtioGPUIrq::filter, fPci, index) : nullptr;
+    if (!fIrq || fWl->addEventSource(fIrq) != kIOReturnSuccess) {
+        VGLOG("MSI-X: no interrupt event source - polling");
+        teardownIrq();
+        return false;
+    }
+    fIrq->enable();
+    return true;
+}
+
+void NMXVirtioGPU::teardownIrq()
+{
+    fIrqOn = false;
+    if (fIrq) {
+        fIrq->disable();
+        if (fWl) fWl->removeEventSource(fIrq);
+        OSSafeReleaseNULL(fIrq);
+    }
+    OSSafeReleaseNULL(fWl);
+    OSSafeReleaseNULL(fIrqOwner);
+}
 
 volatile uint8_t *NMXVirtioGPU::mapCap(uint8_t bar, uint32_t offset, uint32_t length)
 {
@@ -118,11 +191,14 @@ bool NMXVirtioGPU::init(IOPCIDevice *pci)
     wr8(fCommon, kStatus, kStAck | kStDriver | kStFeaturesOk);
     if (!(rd8(fCommon, kStatus) & kStFeaturesOk)) { VGLOG("device refused features 0x%llx", (unsigned long long)want); reset(); return false; }
     fBlob = want & kFGpuBlob; fEdid = want & kFGpuEdid;
+    const bool irq = setupIrq();
     if (!setupQueue()) { reset(); return false; }
+    if (irq && !fIrqOn) { VGLOG("MSI-X: the device took no vector for the control queue - polling"); teardownIrq(); }
     wr8(fCommon, kStatus, kStAck | kStDriver | kStFeaturesOk | kStDriverOk);
     fReady = true;
-    VGLOG("up: device features 0x%llx, using 0x%llx (blob %s, edid %s), control queue %u entries",
-          (unsigned long long)have, (unsigned long long)want, fBlob ? "yes" : "NO", fEdid ? "yes" : "no", fQSize);
+    VGLOG("up: device features 0x%llx, using 0x%llx (blob %s, edid %s), control queue %u entries, %s",
+          (unsigned long long)have, (unsigned long long)want, fBlob ? "yes" : "NO", fEdid ? "yes" : "no", fQSize,
+          fIrqOn ? "MSI-X" : "polled");
     return true;
 }
 
@@ -144,7 +220,10 @@ bool NMXVirtioGPU::setupQueue()
     if (!fCmd) { VGLOG("no memory for the command area"); return false; }
     fCmdKva = (uint8_t *)fCmd->getBytesNoCopy();
     fCmdPhys = fCmd->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-    wr16(fCommon, kQueueMsix, 0xffff);         // no interrupt: the driver polls
+    // the control queue interrupts on vector 0 when there is one; config changes don't interrupt
+    wr16(fCommon, kMsixConfig, kNoVector);
+    wr16(fCommon, kQueueMsix, fIrq ? 0 : kNoVector);
+    fIrqOn = fIrq && rd16(fCommon, kQueueMsix) == 0;
     wr64(fCommon, kQueueDesc, fRingPhys + kOffDesc);
     wr64(fCommon, kQueueDriver, fRingPhys + kOffAvail);
     wr64(fCommon, kQueueDevice, fRingPhys + kOffUsed);
@@ -159,6 +238,7 @@ void NMXVirtioGPU::reset()
 {
     if (fCommon) wr8(fCommon, kStatus, 0);    // QEMU: back to VGA mode
     fReady = false;
+    teardownIrq();
     OSSafeReleaseNULL(fRing);
     fRingKva = nullptr;
     OSSafeReleaseNULL(fCmd);
@@ -169,7 +249,7 @@ void NMXVirtioGPU::reset()
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
 }
 
-uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint32_t respLen)
+uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint32_t respLen, uint64_t *doneAt)
 {
     if (!fReady || cmdLen > kCmdMax || respLen > kRespMax) return 0;
     IOLockLock(fLock);
@@ -187,22 +267,30 @@ uint32_t NMXVirtioGPU::submit(const void *cmd, uint32_t cmdLen, void *resp, uint
     volatile uint16_t *used = (volatile uint16_t *)(fRingKva + kOffUsed);     // flags, idx, ring[]
     uint32_t type = 0;
     const uint64_t t0 = mach_absolute_time();
+    uint64_t done = 0;
     // up to 1 s: the host's GL display can take a frame or two to take a new scanout
-    for (int i = 0; i < 100000; i++) {
+    uint64_t deadline; clock_interval_to_deadline(1, kSecondScale, &deadline);
+    for (;;) {
         mb();
         if (used[1] != fUsedSeen) {
             fUsedSeen = used[1];
             if (resp) memcpy(resp, fRingKva + kOffResp, respLen);
             type = ((GpuHdr *)(fRingKva + kOffResp))->type;
+            // the interrupt's time when it is this answer's (it came after the command went out)
+            const uint64_t at = fIrqAt;
+            done = fIrqOn && at >= t0 ? at : mach_absolute_time();
             break;
         }
-        IODelay(10);
+        if (mach_absolute_time() >= deadline) break;
+        if (fIrqOn) { AbsoluteTime dl; memcpy(&dl, &deadline, sizeof dl); IOLockSleepDeadline(fLock, this, dl, THREAD_UNINT); }
+        else IODelay(10);
     }
+    if (doneAt) *doneAt = done;
     fCommands++;
     {
-        const uint32_t ct = ((const GpuHdr *)fCmdKva)->type;
-        Timing &tm = fTiming[ct == kCmdResourceFlush ? 0 : ct == kCmdSetScanoutBlob ? 1 : 2];
-        uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        const GpuHdr *h = (const GpuHdr *)fCmdKva;
+        Timing &tm = fTiming[h->type == kCmdResourceFlush ? (h->flags & kFlagFence ? 3 : 0) : h->type == kCmdSetScanoutBlob ? 1 : 2];
+        uint64_t ns = 0; absolutetime_to_nanoseconds((done ? done : mach_absolute_time()) - t0, &ns);
         tm.n++; tm.totalNs += ns; if (ns > tm.maxNs) tm.maxNs = ns;
     }
     if (!type) {
@@ -288,4 +376,16 @@ bool NMXVirtioGPU::flush(uint32_t resourceId, uint32_t x, uint32_t y, uint32_t w
     GpuResourceFlush c = {};
     c.hdr.type = kCmdResourceFlush; c.r = { x, y, w, h }; c.resourceId = resourceId;
     return submitNoData(&c, sizeof c, "RESOURCE_FLUSH");
+}
+
+bool NMXVirtioGPU::flushShown(uint32_t resourceId, uint32_t w, uint32_t h, uint64_t *shownAt)
+{
+    GpuResourceFlush c = {};
+    c.hdr.type = kCmdResourceFlush; c.hdr.flags = kFlagFence; c.r = { 0, 0, w, h }; c.resourceId = resourceId;
+    GpuHdr r;
+    IOLockLock(fLock); c.hdr.fenceId = ++fFenceId; IOLockUnlock(fLock);
+    uint32_t t = submit(&c, sizeof c, &r, sizeof r, shownAt);
+    if (t == kRespOkNoData) return true;
+    if (t) { fFailures++; VGLOG("RESOURCE_FLUSH (fenced): response 0x%x", t); }
+    return false;
 }

@@ -5,11 +5,16 @@
 // guest pages, which QEMU exports to the host as a dmabuf (udmabuf) and its GL display shows without copying. A device
 // reset puts QEMU back in VGA mode.
 //
-// One control queue, one command in flight, completion by polling: commands are rare (setup, then one flush per frame).
+// One control queue, one command in flight: commands are rare (setup, then a flush per frame). Completion comes by
+// MSI-X interrupt (the submitter sleeps), or by polling when the interrupt can't be set up.
 #pragma once
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
+
+class NMXVirtioGPUIrq;
 
 class NMXVirtioGPU {
 public:
@@ -36,12 +41,23 @@ public:
     bool disableScanout();
     // tells the host the rectangle changed
     bool flush(uint32_t resourceId, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    // the same, fenced: QEMU (patch 0007) answers it once its display has drawn the frame and lets the guest go on,
+    // which with vblank-paced release is once per host refresh, at a fixed phase; a host without it answers at once.
+    // *shownAt: mach time of the answer (the interrupt's, when interrupts are on)
+    bool flushShown(uint32_t resourceId, uint32_t w, uint32_t h, uint64_t *shownAt);
+    bool interrupts() const { return fIrqOn; }
 
     uint64_t commands() const { return fCommands; }
     uint64_t failures() const { return fFailures; }
-    // round-trip time per command kind (0 flush, 1 set scanout, 2 other): count, total and longest, in ns
+    // round-trip time per command kind (0 flush, 1 set scanout, 2 other, 3 fenced flush): count, total and longest, ns
+    static constexpr unsigned kTimings = 4;
     struct Timing { uint64_t n, totalNs, maxNs; };
-    Timing timing(unsigned kind) const { return kind < 3 ? fTiming[kind] : Timing{}; }
+    Timing timing(unsigned kind) const { return kind < kTimings ? fTiming[kind] : Timing{}; }
+    uint64_t irqs() const { return fIrqs; }
+
+    // from the interrupt event source (NMXVirtioGPUIrq)
+    void irqFilter();
+    void irqAction();
 
 private:
     IOPCIDevice *fPci = nullptr;
@@ -58,12 +74,20 @@ private:
     uint16_t fQSize = 0, fAvailIdx = 0, fUsedSeen = 0;
     IOLock *fLock = nullptr;
     bool fReady = false, fBlob = false, fEdid = false;
-    uint64_t fCommands = 0, fFailures = 0;
-    Timing fTiming[3] = {};
+    uint64_t fCommands = 0, fFailures = 0, fFenceId = 0;
+    Timing fTiming[kTimings] = {};
+    // MSI-X: vector 0 is the control queue's; the filter stamps the time, the action wakes the submitter
+    NMXVirtioGPUIrq *fIrqOwner = nullptr;
+    IOWorkLoop *fWl = nullptr;
+    IOFilterInterruptEventSource *fIrq = nullptr;
+    bool fIrqOn = false;
+    volatile uint64_t fIrqAt = 0, fIrqs = 0;
 
     volatile uint8_t *mapCap(uint8_t bar, uint32_t offset, uint32_t length);
+    bool setupIrq();
+    void teardownIrq();
     bool setupQueue();
-    // sends cmd and waits for the response; returns the response type (0 on timeout)
-    uint32_t submit(const void *cmd, uint32_t cmdLen, void *resp, uint32_t respLen);
+    // sends cmd and waits for the response; returns the response type (0 on timeout); *doneAt: when it came
+    uint32_t submit(const void *cmd, uint32_t cmdLen, void *resp, uint32_t respLen, uint64_t *doneAt = nullptr);
     bool submitNoData(const void *cmd, uint32_t cmdLen, const char *what);
 };
