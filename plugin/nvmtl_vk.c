@@ -2002,7 +2002,10 @@ static int nvmtl_spirv_bmask(const void *p, size_t n, uint64_t out[4])
             uint32_t b = w[i + 3];
             if (b == NVMTL_ADDRESS_BINDING_NUMBER) out[NVMTL_ADDRESS_BINDING >> 6] |= 1ull << (NVMTL_ADDRESS_BINDING & 63);
             else if (b < NVMTL_ADDRESS_BINDING) out[b >> 6] |= 1ull << (b & 63);
-            else if (!(b >= NVMTL_STEX_BINDING_NUMBER && b < NVMTL_STEX_BINDING_NUMBER + NVMTL_NSTEX)) return 0;
+            /* Any other number (192-199 [[color(n)]] framebuffer fetch, 200-479 tile memory) is not a binding of the set
+               layout, so there is nothing to write for it whatever the mask says. Giving up here sent every pipeline of
+               CoreAnimation's fragment modules, which declare color(0..2) behind a function constant, down the write-all
+               path: ~290 descriptor writes per set, most of WindowServer's per-draw CPU. */
         }
         i += wc;
     }
