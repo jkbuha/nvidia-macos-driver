@@ -143,6 +143,36 @@ static void nvmtl_alloc_failed(const char *what) {
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
 @end
 #import "NVMTLObjects.h"
+/* API call census: counts (and for waits, time) per Metal entry point, logged every 2 s as "apistat" while the file
+   /tmp/nvmtl-apistat exists (checked every 2 s). Shows what an app's frames are made of (Minecraft through Apple's
+   GL-over-Metal: draws, compute dispatches, command buffers, CPU waits). Counting is a relaxed atomic add. */
+enum { NVS_DRAW, NVS_DRAWIDX, NVS_DISPATCH, NVS_RENC, NVS_CENC, NVS_BENC, NVS_COMMIT, NVS_WAIT, NVS_WAITNS, NVS_NEWBUF,
+       NVS_NEWBUFBYTES, NVS_REPLACE, NVS_GETBYTES, NVS_MODRANGE, NVS_SETBUF, NVS_SETBYTES, NVS_SETTEX, NVS_SETPSO, NVS_DRAWVERTS, NVS_IDXCOUNT, NVS_INSTANCES, NVS_N };
+static const char *const nvs_name[NVS_N] = { "draw", "drawidx", "dispatch", "renc", "cenc", "benc", "commit", "wait",
+    "wait_ms", "newbuf", "newbuf_kb", "replace", "getbytes", "modrange", "setbuf", "setbytes", "settex", "setpso", "verts", "indices", "instances" };
+static _Atomic unsigned long long g_nvs[NVS_N];
+static void nvmtl_apistat_tick(void);
+static inline void NVS(int k) { atomic_fetch_add_explicit(&g_nvs[k], 1, memory_order_relaxed); }
+static inline void NVSN(int k, unsigned long long n) { atomic_fetch_add_explicit(&g_nvs[k], n, memory_order_relaxed); }
+static void nvmtl_apistat_tick(void)
+{
+    static _Atomic unsigned long long next; static unsigned long long last[NVS_N]; static int on;
+    const unsigned long long now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), n = atomic_load(&next);
+    if (now < n || !atomic_compare_exchange_strong(&next, &(unsigned long long){ n }, now + 2000000000ull)) return;
+    const int was = on; on = access("/tmp/nvmtl-apistat", F_OK) == 0;
+    unsigned long long v[NVS_N];
+    for (int k = 0; k < NVS_N; k++) v[k] = atomic_load_explicit(&g_nvs[k], memory_order_relaxed);
+    if (on && was && n) {
+        char line[900]; int o = 0;
+        for (int k = 0; k < NVS_N && o < (int)sizeof line - 40; k++) {
+            unsigned long long d = v[k] - last[k];
+            if (k == NVS_WAITNS) d /= 1000000ull; else if (k == NVS_NEWBUFBYTES) d >>= 10;
+            if (d) o += snprintf(line + o, sizeof line - (size_t)o, " %s %llu", nvs_name[k], d / 2);
+        }
+        nvlog("apistat per second:%s", line);
+    }
+    memcpy(last, v, sizeof v);
+}
 void nvmtl_vendor_compile_airs(NSDictionary<NSString *, NSString *> *airs,
                                NSDictionary<NSString *, NSString *> *stages);
 void nvmtl_vendor_attach_sass(id device, id pipelineState, id function);
@@ -355,8 +385,11 @@ static bool nvmtl_process_is_allowed(void)
 + (void)load {
     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
     if (localtime_r(&now, &tm)) strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S%z", &tm);
-    nvlog("NVMTLDevice +load in pid %d (static class, image-owned) image %s at %s", getpid(),
-          nvmtl_image_ident((const void *)nvmtl_image_ident, me, sizeof me), ts);
+#ifndef NVMTL_STAMP
+#define NVMTL_STAMP "unstamped"
+#endif
+    nvlog("NVMTLDevice +load in pid %d (static class, image-owned) image %s at %s, build %s", getpid(),
+          nvmtl_image_ident((const void *)nvmtl_image_ident, me, sizeof me), ts, NVMTL_STAMP);
 }
 static void nvmtl_fill_pool_args(uint8_t *a, int second)
 {
@@ -501,7 +534,7 @@ static void nvmtl_amgl_caps(const void *caller)
 
 static void nvmtl_zero_new_buffer(NVMTLBuffer *b, NSUInteger len);
 static __thread int gZeroSkip;
-- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt { NVS(NVS_NEWBUF); NVSN(NVS_NEWBUFBYTES, len);
     if (nvmtl_vk_init()) return nil;
     if (nvmtl_alloc_blocked()) return nil;
     NVMTLBuffer *b = [NVMTLBuffer new];
@@ -522,7 +555,7 @@ static __thread int gZeroSkip;
     if (!gZeroSkip) nvmtl_zero_new_buffer(b, len);
     nvlog("newBufferWithLength:%lu storage %d -> %p%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b, b->_b.map ? "" : " VRAM"); return b; }
 
-- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt {
+- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt { NVS(NVS_NEWBUF); NVSN(NVS_NEWBUFBYTES, len);
     int priv = (((opt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModePrivate);
     MTLResourceOptions o2 = priv ? ((opt & ~(MTLResourceOptions)(0xF << MTLResourceStorageModeShift)) | MTLResourceStorageModeShared) : opt;
     gZeroSkip = bytes != NULL;
