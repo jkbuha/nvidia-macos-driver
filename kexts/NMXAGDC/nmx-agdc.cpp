@@ -206,7 +206,7 @@ static void nvdaAgdcTargets(IOService **pci, IOService **fb)
     // registering, when a matching lookup does not find it yet; the lookups below are the fallback
     IOService *f = gAgdcHintFB, *p = gAgdcHintPCI;
     if (f && p && p->metaCast("IOPCIDevice")) { f->retain(); gAgdcFBRef = f; *fb = f; *pci = p; return; }
-    OSDictionary *m = IOService::serviceMatching("NMXVGAFB"); if (!m) return;
+    OSDictionary *m = IOService::serviceMatching("NMXIntelGPUFB"); if (!m) return;
     f = IOService::copyMatchingService(m); m->release(); if (!f) return;
     OSDictionary *g = IOService::serviceMatching("NMXGPU"); IOService *gpu = g ? IOService::copyMatchingService(g) : nullptr;
     OSSafeReleaseNULL(g);
@@ -221,7 +221,7 @@ static void nvdaAgdcScan(IOService *pci)
 {
     nvdaAgdcDropTable(); gAgdcScanLogged = 0;
     IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
-    OSDictionary *m = IOService::serviceMatching("NMXVGAFB");
+    OSDictionary *m = IOService::serviceMatching("NMXIntelGPUFB");
     OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
     if (!it) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
     OSObject *o;

@@ -420,6 +420,28 @@ public:
             unsigned c = fDM->getFramebufferCount();
             fFBRegistered |= 1u << i;
             gNvHeadsRegistered = fFBRegistered;
+#ifdef NMX_ACCEL
+            // NMXGPU's panel (NMXIntelGPUFB): the display machine may have adopted the framebuffer itself already, when
+            // WindowServer's AGDC 0x980 rescan listed it ("DM: displayModeDidChange", its resource over the live
+            // scan-out), ~1 s before WindowServer's open reaches phase 2. found_framebuffer then adds nothing; the
+            // pipe that drives this framebuffer is the head's pipe (Wildcat Lake: count 1 -> 1, and phase 2 stopped
+            // without powering the pipe on, so every transaction was refused and frames reached the panel by copy).
+            if (c == b && b > 0 && b <= 16) {
+                uint8_t *dm0 = (uint8_t *)fDM;
+                unsigned found = 16;
+                for (unsigned s = 0; s < b && found == 16; s++) {
+                    void *pp = *(void *const volatile *)(dm0 + 0x88 + 8 * s);
+                    if (pp && *(IOService *const volatile *)((const uint8_t *)pp + 0x98) == fb) found = s;
+                }
+                if (found != 16) {
+                    ALOG("  %s: index %u -- already adopted by the display machine: pipe %u drives %s, count %u",
+                         why, i, found, fb->getName(), c);
+                    gNvHeadsPiped |= 1u << i;
+                    added++;
+                    continue;
+                }
+            }
+#endif
             if (c != b + 1) {
                 ALOG("  %s: index %u -- count went %u -> %u; the family did not add it (already known, or the cap "
                      "accel+0xcb0 = %u refused it). Stopping here so no later head takes this one's pipe number.",
