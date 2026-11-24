@@ -140,6 +140,8 @@ public:
     IOReturn validateTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     IOReturn performTransactionCopy(IOAccelDisplayPipeTransaction2 *txn);
+    IOReturn iopCopySurface(IOService *fb, unsigned head, IOSurface *s);   // MeowXE3: also from the ordered panel path
+    IOReturn iopCopyTail(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h, unsigned pitch, bool fromRes);
     bool     isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     void     free() APPLE_KEXT_OVERRIDE;
     enum { kIopSrcSlots = 4 };
