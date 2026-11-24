@@ -1523,12 +1523,14 @@ static void nmxPanelDefaults()
     ALOG("NMXGPU panel: ordered frames on (copied once the GPU has published them), front-buffer re-copy off");
 }
 static bool nmxPanelOrderedOn() { return gNmxBlobOrdered == 1; }
-static SInt64 gCntNmxOrdWaited, gCntNmxOrdTimeout, gCntNmxOrdNs, gCntNmxPanelOrdered;
+static SInt64 gCntNmxOrdWaited, gCntNmxOrdTimeout, gCntNmxOrdNs, gCntNmxPanelOrdered, gCntNmxPanelSlow;
+static SInt32 gCntNmxPanelSlowLogs;
 SYSCTL_INT(_debug, OID_AUTO, nmxfb_blob_ordered, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxBlobOrdered, 0,
            "VM display: 1 = a presented surface goes on the panel once its pixels are in its memory (the flip waits on a "
            "thread call; WindowServer's commit does not wait for the GPU), 0 = flip at once (WindowServer waits)");
 NVACCEL_CNT(nmxfb_ord_waited, gCntNmxOrdWaited, "VM display: ordered flips that waited for the surface's pixels");
 NVACCEL_CNT(nmxfb_panel_ordered, gCntNmxPanelOrdered, "NMXGPU panel: frames copied by the ordered path (after the GPU finished them)");
+NVACCEL_CNT(nmxfb_panel_slow, gCntNmxPanelSlow, "NMXGPU panel: ordered frames that waited over 16 ms for the GPU");
 NVACCEL_CNT(nmxfb_ord_timeout, gCntNmxOrdTimeout, "VM display: ordered flips that gave up waiting (flipped anyway)");
 NVACCEL_CNT(nmxfb_ord_wait_us, gCntNmxOrdNs, "VM display: total time ordered flips waited, us");
 static SInt64 gCntNmxFrontWritten;
@@ -1545,6 +1547,7 @@ static void nmxInstallVmSysctls(void)
     sysctl_register_oid(&sysctl__debug_nmxfb_blob_flips);    sysctl_register_oid(&sysctl__debug_nmxfb_blob_refused);
     sysctl_register_oid(&sysctl__debug_nmxfb_blob_ordered);  sysctl_register_oid(&sysctl__debug_nmxfb_ord_waited);
     sysctl_register_oid(&sysctl__debug_nmxfb_panel_ordered);
+    sysctl_register_oid(&sysctl__debug_nmxfb_panel_slow);
     sysctl_register_oid(&sysctl__debug_nmxfb_ord_timeout);   sysctl_register_oid(&sysctl__debug_nmxfb_ord_wait_us);
     sysctl_register_oid(&sysctl__debug_nmxfb_front_written);  sysctl_register_oid(&sysctl__debug_nmxfb_ord_trace);
 #else
@@ -2207,13 +2210,20 @@ static void nmxPanelOrderedRun(void *p0, void *)
     if (waitedNs > kNmxPanelPollUs * 1000ull / 2) {
         OSAddAtomic64(1, ready ? &gCntNmxOrdWaited : &gCntNmxOrdTimeout);
         OSAddAtomic64((SInt64)(waitedNs / 1000), &gCntNmxOrdNs);
-        if (!ready && gCntNmxOrdTimeout <= 4)
-            ALOG("iop: panel frame of surface 0x%x not published after %u ms (NMXPublished %llu) - copied anyway",
-                 s->getSurfaceID(), (unsigned)(waitedNs / 1000000), (unsigned long long)pub);
+        if (waitedNs > 16000000ull) OSAddAtomic64(1, &gCntNmxPanelSlow);
+        // a slow or late frame: how far the plugin's publishing was behind (target = NMXPending at the transaction)
+        if ((!ready && gCntNmxOrdTimeout <= 40) || (ready && waitedNs > 33000000ull && gCntNmxPanelSlowLogs++ < 40))
+            ALOG("iop: panel frame of surface 0x%x %s after %u ms: target %llu, NMXPublished %llu, NMXPending now %llu",
+                 s->getSurfaceID(), ready ? "published" : "NOT published, skipped (previous frame kept)", (unsigned)(waitedNs / 1000000),
+                 (unsigned long long)e->target, (unsigned long long)pub, (unsigned long long)nmxSurfaceNumber(s, "NMXPending"));
     }
-    if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
-    (void)pipe->iopCopySurface(e->fb, e->head, s);
-    if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
+    // A frame the GPU has not finished after kNmxOrdMaxMs is not copied: copied anyway it showed half-drawn (Launchpad
+    // artifacts while Safari opened, MeowXE3 1.0.13 test). The panel keeps the previous frame; the next one replaces it.
+    if (ready) {
+        if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
+        (void)pipe->iopCopySurface(e->fb, e->head, s);
+        if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
+    }
     OSAddAtomic64(1, &gCntNmxPanelOrdered);
     ((OSObject *)s)->release();
     __atomic_store_n(&e->busy, 0, __ATOMIC_RELEASE);
