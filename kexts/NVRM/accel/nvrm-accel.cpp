@@ -48,6 +48,8 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #include "nvkms-kapi.h"
 #include <sys/sysctl.h>
 #include <libkern/OSAtomic.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOMessage.h>
 extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
 struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
 int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
@@ -67,6 +69,10 @@ static int gNvHeadless = 0;
 static bool gNmxVmDisplay = false;
 static void nmxPanelDefaults();   // NMXGPU's panel (NMXIntelGPUFB): copy finished frames once (below)   // NMXVGAFB (a VM's display) is published: it becomes head 0 of this accelerator
 class NVAccel;
+#ifdef NMX_ACCEL
+static void nmxWakeInstall(NVAccel *a);   // hibernation wake re-enable (defined near callPlatformFunction)
+extern struct sysctl_oid sysctl__debug_nvaccelwake;
+#endif
 static void nmxVmDisplayPublished(NVAccel *a);
 static volatile UInt32 gNmxPhase1Done = 0, gNmxPhase2Done = 0;   // VM display arming (see nmxArmPhase1)
 #endif
@@ -691,6 +697,9 @@ public:
         if (r) {
             registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
             gAccel = this; gEnableAccel = &NVAccel::enableFromHook;
+#ifdef NMX_ACCEL
+            nmxWakeInstall(this);
+#endif
             for (unsigned i = 0; i < NV_CARRIERS; i++) {
                 IOAccelNVRMCarrier *c = OSTypeAlloc(IOAccelNVRMCarrier);
                 if (!c) break;
@@ -1510,6 +1519,9 @@ static void nmxInstallVmSysctls(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_headless);
 #endif
     sysctl_register_oid(&sysctl__debug_nvaccelfb);
+#ifdef NMX_ACCEL
+    sysctl_register_oid(&sysctl__debug_nvaccelwake);
+#endif
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_refused);
@@ -2665,6 +2677,124 @@ static void nmxVmDisplayPublished(NVAccel *a)
     gNmxArmState = "phase 1 scheduled";
     thread_call_enter(gNmxArmCall);
 }
+#endif
+
+#ifdef NMX_ACCEL
+/*
+ * Hibernation wake. IOAcceleratorFamily2 learns of sleep and wake only from the framebuffer's notifications
+ * (IOAccelDisplayPipe::display_change_handler). NMXIntelGPUFB has no power driver of its own, so after a hibernation
+ * resume the WillSleep/DidWake pairs arrive unbalanced and the accelerator is left disabled (accel+0xc78 bit 0x2
+ * clear -> kIOReturnNotReady): every display-pipe transaction is refused and the picture stays frozen.
+ * IOFramebuffer::deliverFramebufferNotification is protected: call the exported symbol (this in rdi).
+ */
+extern "C" IOReturn nmxFbDeliverNotification(void *fb, int event, void *info)
+    __asm("__ZN13IOFramebuffer30deliverFramebufferNotificationEiPv");
+static IONotifier *gNmxWakeNotifier = nullptr;
+static thread_call_t gNmxWakeCall = nullptr;
+static volatile SInt32 gNmxWakeCount = 0;
+
+/*
+ * wake2. IOAcceleratorFamily2 (25G342) decoded:
+ *  - IOAccelDisplayMachine::display_mode_will_change: nest(+0x10c)++; at 0 -> 1 it disables the accelerator
+ *    (clears accel+0xc78 bit 0x2) and destroys the framebuffer resources.
+ *  - display_mode_did_change: nest--; on reaching 0 it re-enables (sets 0x2) when accel+0x180 != 0.
+ *  - fb notify WillSleep(3): info==0 -> display_mode_will_change on every pipe (nest++), info!=0 -> systemWillSleep()
+ *    (sets 0x10) and sets 0x1.  DidWake(4): info!=0 -> if 0x1: systemDidWake() (clears 0x10) and clears 0x1;
+ *    info==0 -> display_mode_did_change on every pipe (nest--, re-enable at 0).
+ * NMXIntelGPUFB has no power driver, so the pairs come unbalanced: 0x11 (WillSleep info!=0 only) or 0x00 with a
+ * nest left > 0 (WillSleep info==0 only). Restore the healthy state whatever happened: clear the sleep bits with a
+ * DidWake info!=0 when 0x1 is set, then balance the nest with display_mode_did_change until it is 0 (that sets 0x2),
+ * then power the head on as phase 2 did at boot, and verify.
+ */
+static uint32_t nmxNest(NVAccel *a) { return a->fDM ? *(const volatile uint32_t *)((uint8_t *)a->fDM + 0x10c) : 0xffffffffu; }
+static uint8_t nmxFlags(NVAccel *a) { return *(const volatile uint8_t *)((const uint8_t *)a + 0xc78); }
+static void nmxWakeLogState(NVAccel *a, const char *when)
+{
+    if (!a) return;
+    ALOG("wake2 %s: accel+0xc78 = 0x%02x, mode nest = %u, accel+0x180 = %s", when, nmxFlags(a), nmxNest(a),
+         *(void *const volatile *)((const uint8_t *)a + 0x180) ? "set" : "NULL");
+    a->reportPipeGates(when);
+}
+
+static void nmxWakeReenable(const char *why)
+{
+    NVAccel *a = NVAccel::gAccel;
+    if (!a || !a->fFB) { ALOG("wake2 (%s): no accelerator or framebuffer -- nothing to do", why); return; }
+    nmxWakeLogState(a, "before");
+    if (nmxFlags(a) & 0x1) {
+        IOReturn r = nmxFbDeliverNotification(a->fFB, 4 /* kIOFBNotifyDidWake */, (void *)1);
+        ALOG("wake2 (%s): sleep bit 0x1 set -> delivered DidWake(info=1) -> 0x%x, accel+0xc78 now 0x%02x", why, r, nmxFlags(a));
+    }
+    if (gNmxVmDisplay && a->fDM) {
+        if (a->fRegLock) IOLockLock(a->fRegLock);
+        unsigned steps = 0;
+        uint32_t nest = nmxNest(a);
+        if (nest > 16) ALOG("wake2 (%s): implausible mode nest %u -- not balancing it", why, nest);
+        else while (nest > 0 && steps < 16) {
+            a->fDM->display_mode_did_change(0);
+            steps++;
+            uint32_t n2 = nmxNest(a);
+            if (n2 >= nest) { ALOG("wake2 (%s): display_mode_did_change did not lower the nest (%u -> %u)", why, nest, n2); break; }
+            nest = n2;
+        }
+        ALOG("wake2 (%s): balanced the mode nest with %u display_mode_did_change call(s), nest now %u, accel+0xc78 = 0x%02x",
+             why, steps, nmxNest(a), nmxFlags(a));
+        for (unsigned i = 0; i < a->fDM->getFramebufferCount(); i++) a->fDM->framebuffer_did_power_on(i);
+        if (a->fRegLock) IOLockUnlock(a->fRegLock);
+    }
+    OSIncrementAtomic(&gNmxWakeCount);
+    nmxWakeLogState(a, "after");
+    const uint8_t after = nmxFlags(a);
+    if (after & 0x2) ALOG("wake2 (%s): done, accelerator ENABLED (0x%02x)", why, after);
+    else ALOG("wake2 (%s): FAILED, enabled bit 0x2 still clear (0x%02x, nest %u, accel+0x180 %s)", why, after, nmxNest(a),
+              *(void *const volatile *)((const uint8_t *)a + 0x180) ? "set" : "NULL -> family will not enable");
+}
+
+static void nmxWakeWork(thread_call_param_t, thread_call_param_t) { nmxWakeReenable("system wake"); }
+
+static IOReturn nmxSleepWakeHandler(void *, void *, UInt32 msg, IOService *, void *arg, vm_size_t)
+{
+    switch (msg) {
+    case kIOMessageCanSystemSleep:
+        if (arg) acknowledgeSleepWakeNotification(((IOPowerStateChangeNotification *)arg)->powerRef);
+        break;
+    case kIOMessageSystemWillSleep:
+        nmxWakeLogState(NVAccel::gAccel, "system will sleep");
+        // sleep/wake interest clients must acknowledge, or the sleep waits for the timeout
+        if (arg) acknowledgeSleepWakeNotification(((IOPowerStateChangeNotification *)arg)->powerRef);
+        break;
+    case kIOMessageSystemHasPoweredOn:
+        nmxWakeLogState(NVAccel::gAccel, "system has powered on");
+        if (gNmxWakeCall) {
+            uint64_t dl; clock_interval_to_deadline(1500, kMillisecondScale, &dl);
+            thread_call_enter_delayed(gNmxWakeCall, dl);   // after the framebuffer's own resume has run
+            ALOG("wake: system has powered on -- re-enabling the accelerator in 1.5 s");
+        }
+        break;
+    default: break;
+    }
+    return kIOReturnSuccess;
+}
+
+static void nmxWakeInstall(NVAccel *a)
+{
+    if (!gNmxWakeCall) gNmxWakeCall = thread_call_allocate(nmxWakeWork, nullptr);
+    if (!gNmxWakeNotifier) gNmxWakeNotifier = registerSleepWakeInterest(&nmxSleepWakeHandler, a, nullptr);
+    ALOG("wake: sleep/wake interest %s, thread call %s", gNmxWakeNotifier ? "registered" : "NOT registered",
+         gNmxWakeCall ? "ready" : "MISSING");
+}
+
+static int nvaccelwake_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gNmxWakeCount;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    if (v == 1) nmxWakeReenable("sysctl debug.nvaccelwake=1");
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccelwake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, nvaccelwake_sysctl, "I",
+            "write 1 (wake2): clear the sleep bits, balance the display mode nest, power the head on; read: re-enables done");
 #endif
 
 IOReturn NVAccel::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
