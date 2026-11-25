@@ -2804,6 +2804,26 @@ IOReturn NVAccel::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, 
 #ifdef NMX_ACCEL
     // NMXVGAFB::open(), on the thread of whoever opened it (WindowServer): phase 2, synchronously
     if (fn && fn->isEqualTo("nmxHeadOpened")) {
+        // jkbuha (NMXGPU lnl-0065, nmxext=1): a further NMXGPU head (the external output, IOFBDependentIndex 1) opened
+        // by WindowServer after head 0 is armed. Register it like phase 2 did head 0, but power on only the pipe the
+        // display machine just added for it: head 0's pipe is live and is not touched again.
+        if (gNmxVmDisplay && p1 && p1 != fFB) {
+            unsigned idx = kNvMaxFB;
+            for (unsigned i = 1; i < kNvMaxFB; i++) if (fFBs[i] == p1) idx = i;
+            if (idx == kNvMaxFB) { ALOG("extra head: %p opened but is not slotted -- no pipe", p1); return kIOReturnBadArgument; }
+            if (!gNmxPhase2Done || !fDM) { ALOG("extra head %u: opened before head 0 was armed -- no pipe yet", idx); return kIOReturnNotReady; }
+            if (fRegLock) IOLockLock(fRegLock);
+            unsigned before = fDM->getFramebufferCount();
+            registerFramebufferLocked(1);
+            unsigned after = fDM->getFramebufferCount();
+            bool piped = (gNvHeadsPiped >> idx) & 1u;
+            if (piped && after > before) fDM->framebuffer_did_power_on(after - 1);
+            reportPipeGates("extra head opened");
+            if (fRegLock) IOLockUnlock(fRegLock);
+            ALOG("extra head %u: display machine framebuffers %u -> %u, %s", idx, before, after,
+                 piped ? "pipe powered on -- WindowServer composites it on this GPU" : "NO PIPE -- it composites on the CPU");
+            return piped ? kIOReturnSuccess : kIOReturnError;
+        }
         if (!gNmxVmDisplay || p1 != fFB) return kIOReturnBadArgument;
         if (!gNmxPhase1Done) { ALOG("VM display: opened before phase 1 -- registering it when phase 1 runs"); return kIOReturnNotReady; }
         if (fRegLock) IOLockLock(fRegLock);
