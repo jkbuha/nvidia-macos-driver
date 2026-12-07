@@ -217,12 +217,33 @@ static void nvdaAgdcTargets(IOService **pci, IOService **fb)
 
 static int gAgdcScanLogged = 0;
 #define SCANLOG(fmt, ...) do { if (gAgdcScanLogged < 8) { gAgdcScanLogged++; FBLOG("AGDC scan: " fmt " [%d/8]", ##__VA_ARGS__, gAgdcScanLogged); } } while (0)
+static OSIterator *nmxAgdcFBIter(IOService *pci, bool *pending)
+{
+    if (pending) *pending = false;
+    if (!pci) return nullptr;
+    IORegistryIterator *ri = IORegistryIterator::iterateOver(pci, gIOServicePlane, kIORegistryIterateRecursively);
+    if (!ri) return nullptr;
+    OSArray *a = OSArray::withCapacity(4);
+    if (!a) { ri->release(); return nullptr; }
+    IORegistryEntry *e; unsigned guard = 0;
+    while ((e = ri->getNextObject()) && guard++ < 512) {
+        if (pending && e->getProperty("NMXExtPending") == kOSBooleanTrue) *pending = true;
+        IOService *f = OSDynamicCast(IOService, e);
+        if (f && f->metaCast("NMXIntelGPUFB") && !f->isInactive()) a->setObject(f);
+    }
+    ri->release();
+    OSIterator *it = a->getCount() ? OSCollectionIterator::withCollection(a) : nullptr;
+    a->release();
+    return it;
+}
 static void nvdaAgdcScan(IOService *pci)
 {
     nvdaAgdcDropTable(); gAgdcScanLogged = 0;
     IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
     OSDictionary *m = IOService::serviceMatching("NMXIntelGPUFB");
-    OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
+    OSIterator *it = nmxAgdcFBIter(pci, nullptr);
+    if (!it && m) it = IOService::getMatchingServices(m);
+    OSSafeReleaseNULL(m);
     if (!it) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
     OSObject *o;
     while (seen < 16 && (o = it->getNextObject())) {
@@ -268,6 +289,12 @@ static void nvdaAgdcWorkBody(void)
         IOService *pci = nullptr, *fb = nullptr; nvdaAgdcTargets(&pci, &fb);
         if (!pci || !fb) { gAgdcState = -1; FBLOG("AGDC: no PCI device or no framebuffer yet (pci %p fb %p)", pci, fb); return; }
         nvdaAgdcScan(pci);
+        for (int w = 0; w < 40; w++) {   // an external head NMXGPU is still publishing: wait for it, up to 2 s
+            bool pending = false; OSIterator *pi = nmxAgdcFBIter(pci, &pending); OSSafeReleaseNULL(pi);
+            if (!pending && gAgdcNFB >= 1) break;
+            IOSleep(50); nvdaAgdcScan(pci);
+            if (w == 39) FBLOG("AGDC: external head still pending after 2 s: %u slot(s)", gAgdcNFB);
+        }
         NMXDeviceControl *d = OSTypeAlloc(NMXDeviceControl);
         if (!d) { gAgdcState = -2; FBLOG("AGDC: alloc failed"); nvdaAgdcDropFB(); return; }
         if (!d->init(nullptr)) { gAgdcState = -3; FBLOG("AGDC: init failed"); d->release(); nvdaAgdcDropFB(); return; }
