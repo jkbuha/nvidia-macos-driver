@@ -297,6 +297,8 @@ class NMXGPUFB : public IOFramebuffer {
     volatile bool fStopping = false;
     int fFlags = 0;
     IOService *fAccel = nullptr;            /* 0x200: the accelerator that armed this head (retained) */
+    int fHead = 0;                          /* lnl-0065: 0 = the panel, 1 = the external output (nmxext=1) */
+    volatile bool fLit = true;              /* lnl-0065: the external output is connected and lit */
     volatile UInt32 fOpenedOnce = 0;
     bool fFlipFailLogged = false;
 
@@ -391,9 +393,28 @@ class NMXGPUFB : public IOFramebuffer {
     }
 
 public:
-    bool initWith(void *dev, const nmx_fb_info &info) {
+    /* lnl-0065: the external output changed: new state (same buffer), then a connect change so WindowServer re-probes */
+    void extUpdate(const nmx_fb_info &info) {
+        bool lit = info.ok != 0;
+        if (lit && info.width == fInfo.width && info.height == fInfo.height && info.phys == fInfo.phys) {
+            fInfo = info;
+            if (info.pclk_khz && info.htotal && info.vtotal) {
+                uint64_t mhz = (uint64_t)info.pclk_khz * 1000000ull / ((uint64_t)info.htotal * info.vtotal);
+                if (mhz >= 20000 && mhz <= 500000) { fRefresh16 = (uint32_t)((mhz << 16) / 1000); fFrameNs = 1000000000000ull / mhz; }
+            }
+        }
+        fLit = lit;
+        FBLOG("lnl-0065 external head: %s %ux%u, connect change to WindowServer", lit ? "connected" : "disconnected",
+              fInfo.width, fInfo.height);
+        if (fConnect.proc && !fStopping) fConnect.proc(fConnect.target, fConnect.ref);
+    }
+    void setLit(bool lit) { fLit = lit; }   /* lnl-0088: published offline (nothing connected at boot) */
+    void adoptAccel(IOService *a) { if (a && !fAccel) { a->retain(); fAccel = a; } }
+    IOService *accel() const { return fAccel; }
+    bool initWith(void *dev, const nmx_fb_info &info, int head = 0) {
         if (!init()) return false;
         fDev = dev;
+        fHead = head;
         fFlags = nmx_xnu_nvram_int("nullmoth-fbflags");
         if (fFlags)
             FBLOG("nullmoth-fbflags 0x%x:%s%s", fFlags, (fFlags & kFbNoConsole) ? " not the console" : "",
@@ -424,11 +445,13 @@ public:
             /* head 0 of NMXAccel, as ericek111's NMXVGAFB: the accelerator's controller ID, and what WindowServer may
                place its flip surfaces in (system memory backs them, nvAllocVram) */
             setProperty("IOFBDependentID", 0x4E4D58560000001ull, 64);
-            setProperty("IOFBDependentIndex", 0ULL, 32);
+            setProperty("IOFBDependentIndex", (unsigned long long)fHead, 32);    /* lnl-0065: head 1 = external */
             setProperty("IOFBMemorySize", (unsigned long long)(1ull << 30), 64);
-            setProperty("built-in", kOSBooleanTrue);
-            nmxVramReserve(((unsigned long long)fInfo.pitch * fInfo.height * 65 / 64 + PAGE_SIZE - 1) &
-                           ~(unsigned long long)(PAGE_SIZE - 1));
+            if (fHead == 0) {
+                setProperty("built-in", kOSBooleanTrue);
+                nmxVramReserve(((unsigned long long)fInfo.pitch * fInfo.height * 65 / 64 + PAGE_SIZE - 1) &
+                               ~(unsigned long long)(PAGE_SIZE - 1));
+            }
             /* NVRMTiming: the record NMXAGDC's link-configuration answers (AGDC K5) read, as NMXVGAFB and NVRMFB
                publish it: magic, pixel clock (Hz), h active/sync start/sync end/total, the same four vertically,
                refresh (mHz), sync polarities */
@@ -444,7 +467,7 @@ public:
             setProperty("IOFBDependentIndex", 0ULL, 32);
         }
         /* MeowXE3: before IOFramebuffer::start - IOFramebuffer::open looks for a "backlight" service */
-        {
+        if (fHead == 0) {
             int level = -1;
             if (nmx_fb_backlight(fDev, -1, &level) == 0 && (fBacklight = NMXBacklightHandler::withDev(fDev, level)) != nullptr) {
                 fBacklight->setName("backlight");
@@ -548,7 +571,7 @@ public:
             if (!a) return kIOReturnBadArgument;
             if (!fAccel) { a->retain(); if (!OSCompareAndSwapPtr(nullptr, a, (void *volatile *)&fAccel)) a->release(); }
             nmx_trace("publish: accel: nmxDisplayReady", 0);
-            nmx_gpu_accel_armed(getProvider());
+            if (fHead == 0) nmx_gpu_accel_armed(getProvider());
             return kIOReturnSuccess;
         }
         if (fn->isEqualTo("nvAllocVram") || fn->isEqualTo("nvFreeVram")) {
@@ -558,6 +581,7 @@ public:
         }
         /* double-buffered frames (NMXAccel 0052): the buffer to copy the next frame into, and its flip onto the panel */
         if (fn->isEqualTo("nmxScanoutBack")) {
+            if (fHead != 0) return kIOReturnUnsupported;    /* lnl-0065: the external head is single-buffered (copy) */
             NVRMVramRequest *r = (NVRMVramRequest *)p1;
             if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
             uint64_t kva = 0; uint32_t pitch = 0;
@@ -568,6 +592,7 @@ public:
             return kIOReturnSuccess;
         }
         if (fn->isEqualTo("nmxScanoutFlip")) {
+            if (fHead != 0) return kIOReturnUnsupported;
             if (!fDev) return kIOReturnNotReady;
             int err = nmx_fb_flip(fDev);
             if (err && !fFlipFailLogged) { fFlipFailLogged = true; nmx_trace("publish: accel: flips off (err)", err); }
@@ -581,7 +606,7 @@ public:
             /* the CPU view of the buffer on the panel now (flips swap the two); the physical address stays the first
                buffer's, which the display machine's live-scan-out resource was made over */
             uint64_t front = fInfo.kva;
-            if (fDev) nmx_fb_front(fDev, &front);
+            if (fDev && fHead == 0) nmx_fb_front(fDev, &front);
             r->kva = (void *)(uintptr_t)front;
             r->phys = fInfo.phys;
             r->actualSize = (unsigned long long)fInfo.pitch * fInfo.height;
@@ -590,7 +615,7 @@ public:
         }
         return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
     }
-    bool isConsoleDevice() override { nmx_trace("publish: cb isConsoleDevice", fFlags); return !(fFlags & kFbNoConsole); }
+    bool isConsoleDevice() override { nmx_trace("publish: cb isConsoleDevice", fFlags); return fHead == 0 && !(fFlags & kFbNoConsole); }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
         nmx_trace("publish: cb getApertureRange", (long)aperture);
         if (aperture != kIOFBSystemAperture) return nullptr;
@@ -717,7 +742,7 @@ public:
     IOReturn getAttributeForConnection(IOIndex idx, IOSelect attr, uintptr_t *value) override {
         if (idx != 0 || !value) return kIOReturnBadArgument;
         switch (attr) {
-        case kConnectionEnable: case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;
+        case kConnectionEnable: case kConnectionCheckEnable: *value = fHead == 0 ? 1 : (fLit ? 1 : 0); return kIOReturnSuccess;
         case kConnectionFlags: *value = fBacklight ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;   /* MeowXE3 */
         case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
         case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
@@ -826,6 +851,122 @@ void nmx_fb_retire_boot_early(IOService *gpu)
     retire_boot_framebuffer(gpu, nullptr, true);
 }
 
+
+/*
+ * lnl-0065 (jkbuha, boot-arg nmxext=1): the external output (USB-C DP alt mode / HDMI adapter) as a second display.
+ * The bridge lights it from its own buffer on a hotplug (override/src/nmx_fb_bridge.c) and calls nmx_fb_ext_hook; a
+ * thread call here publishes a second accelerated head (IOFBDependentIndex 1) the first time, and afterwards only
+ * reports connect/disconnect on it (the buffer stays while the framebuffer exists).
+ */
+static IOService *gExtGpu = nullptr;
+static void *gExtDev = nullptr;
+static NMXGPUFB *gExtFB = nullptr;
+static NMXGPUFB *gPanelFB = nullptr;
+static thread_call_t gExtCall = nullptr;
+static unsigned gExtGen = ~0u;
+static volatile bool gExtStopping = false;
+
+/* lnl-0087: NMXExtPending on NMXGPU tells MeowXE3AGDC an external head is still being published, so its bring-up scan
+   (whose 0x980 reply decides how many display pipes WindowServer builds) waits for it instead of reporting one head */
+static void extPending(bool on)
+{
+    if (!gExtGpu) return;
+    if (on) gExtGpu->setProperty("NMXExtPending", kOSBooleanTrue);
+    else gExtGpu->removeProperty("NMXExtPending");
+}
+
+static void extFireBody(void);
+static void extFire(thread_call_param_t, thread_call_param_t)
+{
+    extFireBody();
+    extPending(false);
+}
+
+static void extFireBody(void)
+{
+    if (gExtStopping || !gExtDev || !gExtGpu) return;
+    nmx_fb_info info;
+    unsigned gen = 0;
+    int err = nmx_fb_ext_info(gExtDev, &info, &gen);
+    if (err == ENODEV) return;
+    if (gen == gExtGen && (gExtFB || !info.ok)) return;
+    gExtGen = gen;
+    if (gExtFB) { gExtFB->extUpdate(info); return; }
+    if (err) { FBLOG("lnl-0065 external output: no buffer (%d), no second display", err); return; }
+    bool accelHead = (nmx_xnu_nvram_int("nullmoth-fbflags") & kFbAccelHead) != 0;
+    NMXGPUFB *fb = accelHead ? OSTypeAlloc(NMXIntelGPUFB) : OSTypeAlloc(NMXGPUFB);
+    if (fb == nullptr || !fb->initWith(gExtDev, info, 1) || !fb->attach(gExtGpu)) {
+        OSSafeReleaseNULL(fb);
+        FBLOG("lnl-0065 external output: framebuffer not created");
+        return;
+    }
+    fb->setLit(info.ok != 0);   /* lnl-0088: before start: WindowServer's first look sees it offline if nothing is plugged in */
+    if (gPanelFB) fb->adoptAccel(gPanelFB->accel());   /* so WindowServer's open registers it with the accelerator */
+    nmx_fb_ext_published(gExtDev, 1);
+    if (!fb->start(gExtGpu)) {
+        nmx_fb_ext_published(gExtDev, 0);
+        fb->detach(gExtGpu);
+        fb->release();
+        FBLOG("lnl-0065 external output: framebuffer did not start");
+        return;
+    }
+    fb->registerService();
+    gExtFB = fb;
+    FBLOG("lnl-0065 external output %ux%u published as a second display (head 1, %s)", info.width, info.height,
+          info.ok ? "connected" : "lnl-0088: offline until a monitor is plugged in");
+}
+
+static void extHook(void *dev)
+{
+    if (dev == gExtDev && gExtCall && !gExtStopping) thread_call_enter(gExtCall);
+}
+
+static void extArm(IOService *gpu, void *dev, NMXGPUFB *panel)
+{
+    if (!nmx_fb_ext_mode()) return;
+    gExtGpu = gpu; gExtDev = dev; gPanelFB = panel; gExtStopping = false;
+    if (!gExtCall) gExtCall = thread_call_allocate(extFire, nullptr);
+    if (!gExtCall) return;
+    nmx_fb_ext_hook = extHook;
+    {
+        nmx_fb_info li; unsigned lg = 0;
+        if (nmx_fb_ext_info(dev, &li, &lg) == 0) extPending(true);   /* lnl-0088: lit or reserved */
+    }
+    /* an output connected at boot was lit by the open. lnl-0086: publish it right away (boot-arg nmxextdelay=N seconds,
+       default 0; lnl-0065 used 20): published 20 s later WindowServer, already running, never opened head 1 (no
+       IODisplayConnect, no user client under it), so it stayed invisible to macOS */
+    uint32_t delay = 0;
+    if (!PE_parse_boot_argn("nmxextdelay", &delay, sizeof(delay))) delay = 0;
+    if (delay > 120) delay = 120;
+    if (delay) {
+        uint64_t d;
+        clock_interval_to_deadline(delay, kSecondScale, &d);
+        thread_call_enter_delayed(gExtCall, d);
+    } else {
+        thread_call_enter(gExtCall);
+    }
+    FBLOG("lnl-0088 nmxext=1: the external output becomes a second display (publish delay %u s)", delay);
+}
+
+static void extDisarm(void *dev)
+{
+    if (dev != gExtDev) return;
+    gExtStopping = true;
+    nmx_fb_ext_hook = nullptr;
+    if (gExtCall) {
+        thread_call_cancel(gExtCall);
+        while (!thread_call_free(gExtCall)) { thread_call_cancel(gExtCall); IOSleep(5); }
+        gExtCall = nullptr;
+    }
+    if (gExtFB) {
+        gExtFB->terminate(kIOServiceSynchronous);
+        gExtFB->release();
+        gExtFB = nullptr;
+        nmx_fb_ext_published(dev, 0);
+    }
+    gPanelFB = nullptr; gExtDev = nullptr; gExtGpu = nullptr;
+}
+
 /* lights the device's outputs and publishes them under 'gpu'; nullptr when there is nothing to show (reason logged) */
 extern "C" int nmx_fb_skip_commit;                     /* override/src/nmx_fb_bridge.c */
 
@@ -874,6 +1015,7 @@ IOService *nmx_fb_publish(IOService *gpu, void *dev)
     fb->registerService();
     nmx_trace("publish: retiring the boot framebuffer", 0);
     retire_boot_framebuffer(gpu, fb);
+    extArm(gpu, dev, fb);   /* lnl-0065: nmxext=1 only */
     nmx_trace("publish: done", 0);
     return fb;
 }
@@ -882,6 +1024,7 @@ void nmx_fb_unpublish(IOService *fbsvc, IOService *gpu, void *dev)
 {
     if (fbsvc == nullptr)
         return;
+    extDisarm(dev);         /* lnl-0065 */
     fbsvc->terminate(kIOServiceSynchronous);
     fbsvc->release();
     nmx_fb_close(dev);

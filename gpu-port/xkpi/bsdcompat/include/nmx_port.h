@@ -33,6 +33,12 @@ int nmx_fb_power(void *dev, int on);
 int nmx_fb_front(void *dev, uint64_t *kva);
 int nmx_fb_back(void *dev, uint64_t *kva, uint32_t *pitch);
 int nmx_fb_flip(void *dev);
+/* lnl-0065 (nmxext=1): the external output as a second display: its buffer/timing (ok = lit), a generation that changes
+   on every connect/disconnect/mode change, whether macOS holds a framebuffer on it, the mode switch, and the change hook */
+int nmx_fb_ext_info(void *dev, struct nmx_fb_info *out, unsigned *gen);
+void nmx_fb_ext_published(void *dev, int yes);
+int nmx_fb_ext_mode(void);
+extern void (*nmx_fb_ext_hook)(void *dev);
 /*
  * MeowXE3: per-client GPU memory (one entry per open DRM file: the process that opened it, its GEM objects and their
  * size, and how much of that is shared with other processes) and the xe system-memory heap in use (TTM TT) and its size.

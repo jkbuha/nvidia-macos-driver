@@ -69,6 +69,18 @@ struct nmx_fb {
     const char *dd_wb[3];
     void *dd_wbh[3];
     uint64_t dd_ph[3][3];           /* physical address of the first, middle and last page when the view was built */
+    /*
+     * lnl-0065 (jkbuha, opt-in boot-arg nmxext=1): an external output (USB-C DP alt mode / HDMI adapter) as a second
+     * display with its own buffer and CRTC instead of a clone of the panel. One external head; the buffer stays
+     * allocated while macOS has a framebuffer on it (ext_published), so a disconnect only takes the output offline.
+     */
+    struct drm_client_buffer *ext_buf;
+    struct iosys_map ext_map;
+    int ext_mapped;
+    int ext_lit;                    /* the external output is lit from ext_buf */
+    int ext_published;              /* xnu/nmx_fb.cpp has an IOFramebuffer on ext_buf: never free or shrink it */
+    unsigned ext_gen;               /* bumped on every change of the external output (connect, disconnect, mode) */
+    struct nmx_fb_info ext_info;
 };
 
 enum { SLOT_FREE, SLOT_WRITING, SLOT_QUEUED, SLOT_PENDING, SLOT_FRONT, SLOT_RESERVED };
@@ -128,6 +140,27 @@ int nmx_xnu_nvram_int(const char *key);	/* xnu/nmx_kext.cpp */
 /* one bridge per PCI function the port drives */
 #define MAX_FB 8
 static struct { void *dev; struct nmx_fb *fb; } fbs[MAX_FB];
+
+/* lnl-0065: boot-arg nmxext=1 turns the extended-display mode on (default 0 = clone, lnl-0064 behaviour exactly) */
+extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+static int nmx_ext_mode = -1;
+static int nmx_ext_on(void)
+{
+    if (nmx_ext_mode < 0) {
+        int v = 0;
+        nmx_ext_mode = (PE_parse_boot_argn("nmxext", &v, sizeof(v)) && v > 0) ? 1 : 0;
+    }
+    return nmx_ext_mode;
+}
+/* set by xnu/nmx_fb.cpp: the external output changed (called from the hotplug path, no locks held) */
+void (*nmx_fb_ext_hook)(void *dev);
+static int ms_is_panel(const struct drm_mode_set *ms)
+{
+    if (ms->num_connectors == 0 || ms->connectors[0] == NULL)
+        return 0;
+    int t = ms->connectors[0]->connector_type;
+    return t == DRM_MODE_CONNECTOR_eDP || t == DRM_MODE_CONNECTOR_DSI || t == DRM_MODE_CONNECTOR_LVDS;
+}
 
 /*
  * amdgpu may put scan-out buffers in system memory on APUs (scatter-gather display); the bridge needs them in
@@ -193,6 +226,203 @@ static void nmx_hp_dump_connectors(struct drm_device *dev)
     mutex_unlock(&dev->mode_config.mutex);
 }
 
+
+/* ---- lnl-0065: the external head (nmxext=1) ------------------------------------------------------------------- */
+static uint64_t map_kva(struct iosys_map *m);
+
+/* a buffer for the external output: one contiguous run of system memory (published by physical address) */
+static int ext_alloc(struct nmx_fb *fb, unsigned w, unsigned h)
+{
+    struct drm_client_buffer *b;
+    struct iosys_map m;
+    nmx_fb_want_stolen = 0;
+    nmx_ttm_want_contig = 1;
+    b = drm_client_framebuffer_create(&fb->client, w, h, DRM_FORMAT_XRGB8888);
+    if (IS_ERR(b)) {
+        nmx_ttm_want_contig = 0;
+        printf("NullMoth display: lnl-0065 external buffer %ux%u not created (%ld)\n", w, h, PTR_ERR(b));
+        return ENOMEM;
+    }
+    int err = -drm_client_buffer_vmap(b, &m);
+    nmx_ttm_want_contig = 0;
+    if (err) {
+        printf("NullMoth display: lnl-0065 external buffer would not map (%d)\n", err);
+        drm_client_framebuffer_delete(b);
+        return err;
+    }
+    const char *va = m.is_iomem ? (const char *)m.vaddr_iomem : (const char *)m.vaddr;
+    uint64_t size = (uint64_t)b->fb->pitches[0] * h, base = nmx_xnu_kva_to_phys(va);
+    for (uint64_t off = PAGE_SIZE; off < size && base != 0; off += PAGE_SIZE)
+        if (nmx_xnu_kva_to_phys(va + off) != base + off)
+            base = 0;
+    if (base == 0) {
+        printf("NullMoth display: lnl-0065 external buffer is not physically contiguous\n");
+        drm_client_buffer_vunmap(b);
+        drm_client_framebuffer_delete(b);
+        return EFAULT;
+    }
+    memset(__DECONST(char *, va), 0, size);
+    fb->ext_buf = b;
+    fb->ext_map = m;
+    fb->ext_mapped = 1;
+    fb->ext_info.width = w;
+    fb->ext_info.height = h;
+    fb->ext_info.pitch = b->fb->pitches[0];
+    fb->ext_info.phys = base;
+    fb->ext_info.size = round_page(size);
+    fb->ext_info.kva = (uint64_t)(uintptr_t)va;
+    printf("NullMoth display: lnl-0065 external buffer %ux%u pitch %u at phys 0x%llx\n", w, h, fb->ext_info.pitch,
+           (unsigned long long)base);
+    return 0;
+}
+
+static void ext_free(struct nmx_fb *fb)
+{
+    if (fb->ext_buf == NULL)
+        return;
+    if (fb->ext_mapped)
+        drm_client_buffer_vunmap(fb->ext_buf);
+    drm_client_framebuffer_delete(fb->ext_buf);
+    fb->ext_buf = NULL;
+    fb->ext_mapped = 0;
+}
+
+/*
+ * After a probe: give the first non-panel output that has a mode the external buffer (allocated or resized here while
+ * macOS has no framebuffer on it), the panel its own buffer. Called with flip_lock held, before the commit.
+ */
+/*
+ * lnl-0088: hot-plug after login. With nothing connected at boot the external head is still published (offline) over a
+ * reserved buffer, so the AGDC reply and WindowServer's display pipes include it from the start (WindowServer asks
+ * once). Size: boot-args nmxextw/nmxexth (default 1920x1080). Timing: a CVT-like 60 Hz guess for macOS until a monitor
+ * comes; a monitor plugged in later is driven in the connector mode that matches the published buffer, if it has one.
+ */
+static void ext_reserve(struct nmx_fb *fb)
+{
+    uint32_t w = 1920, h = 1080, v;
+    if (PE_parse_boot_argn("nmxextw", &v, sizeof(v)) && v >= 640 && v <= 7680) w = v;
+    if (PE_parse_boot_argn("nmxexth", &v, sizeof(v)) && v >= 480 && v <= 4320) h = v;
+    if (ext_alloc(fb, w, h) != 0)
+        return;
+    if (w == 1920 && h == 1080) {       /* CEA 1080p60 */
+        fb->ext_info.pclk_khz = 148500; fb->ext_info.htotal = 2200; fb->ext_info.vtotal = 1125;
+        fb->ext_info.hsync_start = 2008; fb->ext_info.hsync_end = 2052; fb->ext_info.vsync_start = 1084; fb->ext_info.vsync_end = 1089;
+    } else {                            /* reduced-blanking-like guess at 60 Hz */
+        fb->ext_info.htotal = w + 160; fb->ext_info.vtotal = h + 45;
+        fb->ext_info.hsync_start = w + 48; fb->ext_info.hsync_end = w + 80;
+        fb->ext_info.vsync_start = h + 3; fb->ext_info.vsync_end = h + 8;
+        fb->ext_info.pclk_khz = (uint32_t)((uint64_t)fb->ext_info.htotal * fb->ext_info.vtotal * 60 / 1000);
+    }
+    fb->ext_info.ok = 0;
+    printf("NullMoth display: lnl-0088 nothing on the external output at boot: %ux%u reserved, head published offline\n", w, h);
+}
+
+/* lnl-0088: the connected output's mode list has the published buffer's size: drive it in that mode instead */
+static int ext_match_mode(struct nmx_fb *fb, struct drm_mode_set *ems, struct drm_display_mode *want)
+{
+    struct drm_device *dev = fb->client.dev;
+    struct drm_connector *conn;
+    struct drm_display_mode *m, best = {0};
+    int have = 0;
+    mutex_lock(&fb->client.modeset_mutex);
+    conn = (ems->num_connectors > 0) ? ems->connectors[0] : NULL;
+    mutex_unlock(&fb->client.modeset_mutex);
+    if (conn == NULL)
+        return 0;
+    mutex_lock(&dev->mode_config.mutex);
+    list_for_each_entry(m, &conn->modes, head) {
+        if (m->hdisplay != (int)fb->ext_info.width || m->vdisplay != (int)fb->ext_info.height)
+            continue;
+        if (m->flags & DRM_MODE_FLAG_INTERLACE)
+            continue;
+        int r = drm_mode_vrefresh(m), br = have ? drm_mode_vrefresh(&best) : 0;
+        if (!have || (br > 60 && r >= 59 && r < br) || (br < 59 && r > br)) { best = *m; have = 1; }
+    }
+    mutex_unlock(&dev->mode_config.mutex);
+    if (!have)
+        return 0;
+    struct drm_display_mode *dup = drm_mode_duplicate(dev, &best);
+    if (dup == NULL)
+        return 0;
+    mutex_lock(&fb->client.modeset_mutex);
+    if (ems->mode != NULL)
+        drm_mode_destroy(dev, ems->mode);
+    ems->mode = dup;
+    mutex_unlock(&fb->client.modeset_mutex);
+    *want = best;
+    printf("NullMoth display: lnl-0088 external output driven at %dx%d@%d to match the published buffer\n",
+           best.hdisplay, best.vdisplay, drm_mode_vrefresh(&best));
+    return 1;
+}
+
+static void ext_setup(struct nmx_fb *fb, int boot)
+{
+    struct drm_mode_set *ms, *ems = NULL;
+    struct drm_display_mode want = {0};
+    int found = 0, was = fb->ext_lit;
+    mutex_lock(&fb->client.modeset_mutex);
+    drm_client_for_each_modeset(ms, &fb->client)
+        if (ms->mode != NULL && !ms_is_panel(ms) && !found) {
+            want = *ms->mode;
+            ems = ms;
+            found = 1;
+        }
+    mutex_unlock(&fb->client.modeset_mutex);
+    if (found && fb->ext_buf != NULL && fb->ext_published &&
+        (fb->ext_info.width != (unsigned)want.hdisplay || fb->ext_info.height != (unsigned)want.vdisplay))
+        ext_match_mode(fb, ems, &want);
+
+    if (found && fb->ext_buf != NULL &&
+        (fb->ext_info.width != (unsigned)want.hdisplay || fb->ext_info.height != (unsigned)want.vdisplay)) {
+        if (fb->ext_published && fb->ext_info.width >= (unsigned)want.hdisplay && fb->ext_info.height >= (unsigned)want.vdisplay)
+            printf("NullMoth display: lnl-0065 new external mode %dx%d fits the published %ux%u buffer\n",
+                   want.hdisplay, want.vdisplay, fb->ext_info.width, fb->ext_info.height);
+        else if (fb->ext_published) {
+            printf("NullMoth display: lnl-0065 external mode %dx%d does not fit the published %ux%u buffer: kept off\n",
+                   want.hdisplay, want.vdisplay, fb->ext_info.width, fb->ext_info.height);
+            found = 0;
+        } else
+            ext_free(fb);
+    }
+    if (found && fb->ext_buf == NULL && ext_alloc(fb, want.hdisplay, want.vdisplay) != 0)
+        found = 0;
+    if (found) {
+        fb->ext_info.pclk_khz = (uint32_t)want.clock;
+        fb->ext_info.htotal = want.htotal;
+        fb->ext_info.vtotal = want.vtotal;
+        fb->ext_info.hsync_start = want.hsync_start;
+        fb->ext_info.hsync_end = want.hsync_end;
+        fb->ext_info.vsync_start = want.vsync_start;
+        fb->ext_info.vsync_end = want.vsync_end;
+        fb->ext_info.ok = 1;
+    } else {
+        fb->ext_info.ok = 0;
+        if (boot && fb->ext_buf == NULL)
+            ext_reserve(fb);
+    }
+    fb->ext_lit = found;
+    /* the panel and the external output get their own buffers; any further output clones the panel */
+    mutex_lock(&fb->client.modeset_mutex);
+    int ext_given = 0;
+    drm_client_for_each_modeset(ms, &fb->client) {
+        if (ms->mode == NULL)
+            continue;
+        if (ms_is_panel(ms))
+            ms->fb = fb->buffer->fb;
+        else if (found && !ext_given) {
+            ms->fb = fb->ext_buf->fb;
+            ext_given = 1;
+        } else {
+            ms->fb = fb->buffer->fb;    /* not ours to extend: a clone of the panel, as without nmxext */
+        }
+    }
+    mutex_unlock(&fb->client.modeset_mutex);
+    if (was != fb->ext_lit || found)
+        fb->ext_gen++;
+    printf("NullMoth display: lnl-0065 external output %s%s (gen %u)\n", found ? "lit " : "off",
+           found ? "from its own buffer" : "", fb->ext_gen);
+}
+
 /* a monitor plugged or unplugged: probe again and light what is there now with the same buffer */
 static int bridge_hotplug(struct drm_client_dev *client)
 {
@@ -210,6 +440,30 @@ static int bridge_hotplug(struct drm_client_dev *client)
         return 0;
     }
     printf("NullMoth display: lnl-0063 hotplug: bridge callback reached\n");
+    if (nmx_ext_on()) {     /* lnl-0065: the external output gets its own buffer and its preferred mode */
+        if (fb->flip_wq != NULL)
+            flush_work(&fb->flip_work);
+        mutex_lock(&fb->flip_lock);
+        int perr = drm_client_modeset_probe(client, 0, 0);
+        printf("NullMoth display: lnl-0065 hotplug: probe -> %d\n", perr);
+        nmx_hp_dump_connectors(client->dev);
+        if (perr == 0)
+            ext_setup(fb, 0);
+        mutex_unlock(&fb->flip_lock);
+        if (perr != 0)
+            return 0;
+        int cerr = drm_client_modeset_commit(client);
+        for (int tries = 0; cerr == -EBUSY && tries < 5; tries++) {
+            msleep(2);
+            cerr = drm_client_modeset_commit(client);
+        }
+        printf("NullMoth display: lnl-0065 hotplug: commit -> %d\n", cerr);
+        if (nmx_fb_ext_hook != NULL)
+            for (int i = 0; i < MAX_FB; i++)
+                if (fbs[i].fb == fb)
+                    nmx_fb_ext_hook(fbs[i].dev);
+        return 0;
+    }
     {
         int perr = drm_client_modeset_probe(client, fb->info.width, fb->info.height);
         int cerr;
@@ -302,6 +556,7 @@ static void bridge_free(struct nmx_fb *fb)
         if (fb->slot[i] != NULL)
             drm_client_framebuffer_delete(fb->slot[i]);
     }
+    ext_free(fb);       /* lnl-0065 */
     drm_client_release(&fb->client);
     kfree(fb);
 }
@@ -357,7 +612,8 @@ int nmx_fb_open(void *devp, struct nmx_fb_info *out)
     mutex_lock(&fb->client.modeset_mutex);
     drm_client_for_each_modeset(ms, &fb->client)
         if (ms->mode != NULL && (best == NULL ||
-            (u64)ms->mode->hdisplay * ms->mode->vdisplay > (u64)best->hdisplay * best->vdisplay))
+            (u64)ms->mode->hdisplay * ms->mode->vdisplay > (u64)best->hdisplay * best->vdisplay) &&
+            !(nmx_ext_on() && !ms_is_panel(ms)))     /* lnl-0065: with nmxext=1 the buffer is the panel's */
             best = ms->mode;
     if (best != NULL) {
         out->width = best->hdisplay;
@@ -495,11 +751,15 @@ slot0_again:
            (!fb->slot0_sys && fb->sysslots >= 2) ? ", stolen buffer parked after the first flip" : "");
     nmx_trace("fb: back buffer for flips", fb->flips_ok);
 
-    mutex_lock(&fb->client.modeset_mutex);
-    drm_client_for_each_modeset(ms, &fb->client)
-        if (ms->mode != NULL)
-            ms->fb = fb->buffer->fb;
-    mutex_unlock(&fb->client.modeset_mutex);
+    if (nmx_ext_on()) {
+        ext_setup(fb, 1);   /* lnl-0065: an external output connected at boot gets its own buffer */
+    } else {
+        mutex_lock(&fb->client.modeset_mutex);
+        drm_client_for_each_modeset(ms, &fb->client)
+            if (ms->mode != NULL)
+                ms->fb = fb->buffer->fb;
+        mutex_unlock(&fb->client.modeset_mutex);
+    }
     nmx_trace("fb: drm_client_modeset_commit (skipped)", nmx_fb_skip_commit);
     err = nmx_fb_skip_commit ? 0 : -drm_client_modeset_commit(&fb->client);
     nmx_trace("fb: modeset commit (err)", err);
@@ -873,8 +1133,12 @@ static void point_outputs_at(struct nmx_fb *fb, struct drm_client_buffer *b)
     struct drm_mode_set *ms;
     mutex_lock(&fb->client.modeset_mutex);
     drm_client_for_each_modeset(ms, &fb->client)
-        if (ms->mode != NULL)
-            ms->fb = b->fb;
+        if (ms->mode != NULL) {
+            if (nmx_ext_on() && !ms_is_panel(ms))
+                ms->fb = fb->ext_lit && fb->ext_buf ? fb->ext_buf->fb : b->fb;     /* lnl-0065 */
+            else
+                ms->fb = b->fb;
+        }
     mutex_unlock(&fb->client.modeset_mutex);
 }
 
@@ -1125,4 +1389,38 @@ int nmx_fb_power(void *dev, int on)
             return err;
         }
     return ENODEV;
+}
+
+
+/* ---- lnl-0065: the external head for xnu/nmx_fb.cpp --------------------------------------------------------- */
+int nmx_fb_ext_info(void *dev, struct nmx_fb_info *out, unsigned *gen)
+{
+    struct nmx_fb *fb = fb_of(dev);
+    memset(out, 0, sizeof(*out));
+    if (fb == NULL || !nmx_ext_on())
+        return ENODEV;
+    mutex_lock(&fb->flip_lock);
+    if (fb->ext_buf != NULL) {
+        *out = fb->ext_info;
+        out->ok = fb->ext_lit;
+    }
+    if (gen) *gen = fb->ext_gen;
+    mutex_unlock(&fb->flip_lock);
+    return fb->ext_buf != NULL ? 0 : ENOENT;
+}
+
+/* macOS has (1) or no longer has (0) a framebuffer over the external buffer: it must not be freed while it has one */
+void nmx_fb_ext_published(void *dev, int yes)
+{
+    struct nmx_fb *fb = fb_of(dev);
+    if (fb == NULL)
+        return;
+    mutex_lock(&fb->flip_lock);
+    fb->ext_published = !!yes;
+    mutex_unlock(&fb->flip_lock);
+}
+
+int nmx_fb_ext_mode(void)
+{
+    return nmx_ext_on();
 }
