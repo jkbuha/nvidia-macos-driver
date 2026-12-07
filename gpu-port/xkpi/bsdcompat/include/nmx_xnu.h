@@ -53,8 +53,8 @@ int nmx_xnu_mm_copy(void *mm, uint64_t uaddr, void *kbuf, size_t len, int to_use
  * Wires npages of user memory at uaddr in mm's process (mm NULL: the calling process) and returns each page's
  * physical address, plus a handle that keeps the range wired until nmx_xnu_user_unwire. Returns 0 or an errno.
  */
-int nmx_xnu_user_wire(void *mm, uint64_t uaddr, size_t npages, int write, uint64_t *phys, void **handle);
-void nmx_xnu_user_unwire(void *handle);
+int nmx_xnu_user_wire(void *mm, uint64_t uaddr, size_t npages, int write, uint64_t *phys, void **handle, int *ro_fallback);   /* lnl-0073: ro_fallback */
+void nmx_xnu_user_unwire(void *handle, uint64_t t_unpin);   /* lnl-0074: t_unpin = mach time of the pin's first put, 0 = unknown */
 
 /* ---- DMA (nmx_dma.cpp) -------------------------------------------------------------------------------------------- */
 
@@ -73,10 +73,19 @@ void nmx_xnu_pci_write(void *pci, int reg, uint32_t val, int width);
 void nmx_xnu_pci_location(void *pci, uint32_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func);
 /* maps BAR at config register 'bar_reg' (0x10..0x24); returns the kernel address, its physical base and size */
 void *nmx_xnu_pci_map_bar(void *pci, int bar_reg, int cache, uint64_t *phys, uint64_t *size, void **handle);
+void nmx_xnu_pci_unmap_bar(void *handle);	/* releases what nmx_xnu_pci_map_bar returned in 'handle' */
 /* BAR at config register 'bar_reg' as IOKit assigned it (never sized by writing the BAR); 0 = no such BAR */
 int nmx_xnu_pci_bar_info(void *pci, int bar_reg, uint64_t *phys, uint64_t *size, int *is_io);
 /* message-signalled interrupts: number available, and handler registration (handler runs on a work loop thread) */
 int nmx_xnu_pci_msi_count(void *pci);
+/* the driver state dump (xnu/nmx_diag.cpp): what NMX_DRM_IOCTL_DEBUG_DUMP runs */
+void nmx_xnu_set_dump_hook(void (*fn)(void));
+void nmx_xnu_diag_fini(void);
+void nmx_xnu_run_dump(void);
+/* the DRM user client (xnu/nmx_drmuc.cpp): one open of the devfs node at path, driven like the device file */
+int nmx_xnu_uc_open(const char *path, int *open_minor);
+int nmx_xnu_uc_ioctl(int open_minor, unsigned long cmd, void *data);
+void nmx_xnu_uc_close(int open_minor);
 int nmx_xnu_pci_irq_setup(void *pci, int vector, void (*handler)(void *), void *arg, void **cookie);
 void nmx_xnu_pci_irq_teardown(void *cookie);
 /* returns once a handler running on this source has finished */
@@ -176,5 +185,11 @@ int nmx_cdev_poll(int open_id, int events);
 
 #ifdef __cplusplus
 }
+#endif
+
+#ifdef __cplusplus
+/* IOLog of the IOKit glue also goes to the flight recorder (xnu/nmx_flight.cpp, active with nmxtrace) */
+extern "C" void nmx_flight_iolog(const char *fmt, ...) __printflike(1, 2);
+#define IOLog nmx_flight_iolog
 #endif
 #endif

@@ -60,8 +60,19 @@ int nmx_malloc_init(void)
     return big_lock ? 0 : ENOMEM;
 }
 
+int64_t nmx_malloc_bytes;   /* lnl-0017: bytes held by all malloc types */
+/* lnl-0018: every type used is linked once into nmx_malloc_types (flag bit 62 of ks_version), for the heartbeat */
+struct malloc_type *nmx_malloc_types;
+#define NMX_MT_LINKED (1UL << 62)
 static void account(struct malloc_type *type, int64_t delta)
 {
+    __atomic_fetch_add(&nmx_malloc_bytes, delta, __ATOMIC_RELAXED);
+    if (type && !(__atomic_fetch_or(&type->ks_version, NMX_MT_LINKED, __ATOMIC_SEQ_CST) & NMX_MT_LINKED)) {
+        struct malloc_type *h = __atomic_load_n(&nmx_malloc_types, __ATOMIC_SEQ_CST);
+        do {
+            type->ks_next = h;
+        } while (!__atomic_compare_exchange_n(&nmx_malloc_types, &h, type, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    }
     if (type)
         __atomic_fetch_add(&type->ks_inuse, (uint64_t)delta, __ATOMIC_RELAXED);
 }

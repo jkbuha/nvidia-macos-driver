@@ -56,6 +56,15 @@ static lck_spin_t *pg_lock;               /* registry, chunk list and free list 
 static struct backing *chunks;
 static struct vm_page *free_pages;         /* free single pages, linked through plinks.s.ss */
 static u_int free_count;
+static void q_poison(void *kva);
+static struct vm_page *q_head, *q_tail;
+extern u_int nmx_q_count;
+extern uint64_t mach_absolute_time(void);
+extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+int64_t nmx_pg_backing_pages;   /* lnl-0017: pages of wired memory the page pool holds */
+u_int nmx_pg_free_count(void);
+u_int nmx_pg_free_count(void) { return free_count; }
+int64_t nmx_pg_fict, nmx_pin_live, nmx_pin_pages;   /* lnl-0019: fictitious records, live user pins, pinned pages */
 static uint64_t pages_live;                /* pages currently handed out (all kinds) */
 
 static unsigned reg_bucket(vm_paddr_t pfn)
@@ -157,11 +166,13 @@ static struct backing *backing_alloc(int kind, size_t npages, int contiguous, ui
         free(bk, M_NMXPAGE);
         return NULL;
     }
+    __atomic_fetch_add(&nmx_pg_backing_pages, (int64_t)npages, __ATOMIC_RELAXED);
     return bk;
 }
 
 static void backing_release(struct backing *bk)
 {
+    __atomic_fetch_sub(&nmx_pg_backing_pages, (int64_t)bk->npages, __ATOMIC_RELAXED);
     lck_spin_lock(pg_lock);
     struct reg_entry *ents = backing_unregister_locked(bk);
     lck_spin_unlock(pg_lock);
@@ -172,10 +183,65 @@ static void backing_release(struct backing *bk)
 
 /* ---- allocation --------------------------------------------------------------------------------------------------- */
 
+/*
+ * lnl-0022 free quarantine + poison: a freed pool page is filled with 0x5a and flushed to memory, then waits
+ * NMX_Q_NS before reuse. When it leaves the quarantine its cache lines are flushed and it is compared with the
+ * poison: any difference was written after the page was freed (the GPU through a stale mapping, or a CPU bug).
+ */
+#define NMX_Q_NS 2000000000ULL
+extern uint64_t mach_absolute_time(void);
+extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+static struct vm_page *q_head, *q_tail;
+u_int nmx_q_count;
+uint64_t nmx_uaf_count, nmx_uaf_pa, nmx_uaf_val;
+uint32_t nmx_uaf_off;
+
+static void q_flush(void *kva)
+{
+    for (size_t o = 0; o < PAGE_SIZE; o += 64)
+        __builtin_ia32_clflush((char *)kva + o);
+    __builtin_ia32_mfence();
+}
+
+static void q_poison(void *kva)
+{
+    memset(kva, 0x5a, PAGE_SIZE);
+    q_flush(kva);
+}
+
+/* pg_lock held: moves up to 64 pages whose quarantine is over to the free list, checking the poison */
+static void q_release_locked(void)
+{
+    uint64_t now = mach_absolute_time();
+    for (int n = 0; n < 64 && q_head && now - q_head->nmx_freed_at >= NMX_Q_NS; n++) {
+        struct vm_page *m = q_head;
+        q_head = (struct vm_page *)(uintptr_t)m->plinks.s.ss.sle_next;
+        if (q_head == NULL)
+            q_tail = NULL;
+        nmx_q_count--;
+        if (m->nmx_kva) {
+            q_flush(m->nmx_kva);
+            const uint64_t *w = m->nmx_kva;
+            for (size_t i = 0; i < PAGE_SIZE / 8; i++)
+                if (w[i] != 0x5a5a5a5a5a5a5a5aULL) {
+                    nmx_uaf_count++;
+                    nmx_uaf_pa = m->phys_addr;
+                    nmx_uaf_off = (uint32_t)(i * 8);
+                    nmx_uaf_val = w[i];
+                    break;
+                }
+        }
+        m->plinks.s.ss.sle_next = free_pages;
+        free_pages = m;
+        free_count++;
+    }
+}
+
 static struct vm_page *single_alloc(void)
 {
     for (;;) {
         lck_spin_lock(pg_lock);
+        q_release_locked();
         struct vm_page *m = free_pages;
         if (m) {
             free_pages = (struct vm_page *)(uintptr_t)m->plinks.s.ss.sle_next;
@@ -240,6 +306,14 @@ vm_page_t vm_page_alloc_noobj_contig(int req, u_long npages, vm_paddr_t low, vm_
     return &bk->pages[0];
 }
 
+/*
+ * lnl-0025: a page freed while it is already free (in the quarantine or on the free list, flag 0x8000) is a double
+ * free: counted, the page address and the two callers above us kept for the heartbeat, and the free refused, so
+ * live counts stay right. A free of a page that was freed and then handed out again cannot be told apart here.
+ */
+uint64_t nmx_df_count, nmx_df_pa, nmx_df_ra0, nmx_df_ra1;
+uint32_t nmx_df_kind;
+
 /* returns one page to its backing; the backing is released when its last page comes back */
 void vm_page_free(vm_page_t m)
 {
@@ -247,12 +321,37 @@ void vm_page_free(vm_page_t m)
     if (bk == NULL || bk->kind == BK_FICTITIOUS)
         return;
     lck_spin_lock(pg_lock);
+    if (!(m->flags & 0x8000)) {     /* lnl-0048: record the release for the stale-mapping diagnostic */
+        m->nmx_free_at = mach_absolute_time();
+        m->nmx_free_ra[0] = (uint64_t)__builtin_return_address(0);
+        m->nmx_free_ra[1] = (uint64_t)__builtin_return_address(1);
+    }
+    if (m->flags & 0x8000) {
+        nmx_df_count++;
+        nmx_df_pa = m->phys_addr;
+        nmx_df_kind = (uint32_t)bk->kind;
+        nmx_df_ra0 = (uint64_t)__builtin_return_address(0);
+        nmx_df_ra1 = (uint64_t)__builtin_return_address(1);   /* Darwin keeps frame pointers */
+        lck_spin_unlock(pg_lock);
+        return;
+    }
+    m->flags |= 0x8000;         /* lnl-0020: free (page_prepare clears flags); lnl-0025: also BK_RUN pages */
     pages_live--;
     bk->live--;
     if (bk->kind == BK_CHUNK) {
-        m->plinks.s.ss.sle_next = free_pages;
-        free_pages = m;
-        free_count++;
+        lck_spin_unlock(pg_lock);
+        if (m->nmx_kva != NULL)
+            q_poison(m->nmx_kva);   /* lnl-0022: outside the lock */
+        lck_spin_lock(pg_lock);
+        /* lnl-0022: freed pages wait NMX_Q_NS in a FIFO before they can be handed out again */
+        m->nmx_freed_at = mach_absolute_time();
+        m->plinks.s.ss.sle_next = NULL;
+        if (q_tail)
+            q_tail->plinks.s.ss.sle_next = m;
+        else
+            q_head = m;
+        q_tail = m;
+        nmx_q_count++;
         lck_spin_unlock(pg_lock);
         return;
     }
@@ -290,8 +389,11 @@ void vm_page_wire(vm_page_t m)
  * which is where Linux drivers release userptr pages.
  */
 struct user_pin {
-    void *handle;                          /* nmx_xnu_user_wire descriptor */
+    void *handle;                          /* nmx_xnu_user_wire handle */
     volatile u_int remaining;              /* page puts still to come */
+    u_int npages;                          /* lnl-0019 */
+    uint64_t t_first_put;                  /* lnl-0074: mach time of the first put (unpin start) */
+    int pid;                               /* lnl-0075: the process that pinned (ioctl caller) */
 };
 struct pin_ref {
     struct user_pin *pin;
@@ -301,7 +403,9 @@ struct pin_ref {
 static void pin_put(struct user_pin *pin)
 {
     if (__atomic_sub_fetch(&pin->remaining, 1, __ATOMIC_SEQ_CST) == 0) {
-        nmx_xnu_user_unwire(pin->handle);
+        __atomic_fetch_sub(&nmx_pin_live, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&nmx_pin_pages, (int64_t)pin->npages, __ATOMIC_RELAXED);
+        nmx_xnu_user_unwire(pin->handle, pin->t_first_put);
         free(pin, M_NMXPAGE);
     }
 }
@@ -322,20 +426,105 @@ static struct user_pin *page_pop_pin(vm_page_t m)
     return pin;
 }
 
+/*
+ * lnl-0073: what a pin found, for the userptr diagnostics (nmx_xe_hmm.c) and the UDP line (nmx_gup_state):
+ * physical range and runs, pages outside RAM (9350 map), pages whose record belongs to the port's own pool ("alias":
+ * Linux refuses GUP on such memory, a GEM BO mmap being VM_PFNMAP), pages another pin already holds, and whether xnu
+ * could only wire the range for reading. Boot-arg nmxgupstrict=1 refuses a pin that holds any port-owned page (-EFAULT).
+ */
+struct nmx_gup_info {
+    uint64_t pa_min, pa_max;
+    uint32_t runs, nonram, alias, shared, ro;
+};
+extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+uint64_t nmx_gup_pins, nmx_gup_ro, nmx_gup_nonram, nmx_gup_alias_pins, nmx_gup_alias_pages, nmx_gup_shared,
+         nmx_gup_refused;
+/*
+ * lnl-0075: boot-arg nmxgupnoshare=1 refuses (-EBUSY) a pin when any of its pages is already pinned by ANOTHER process,
+ * so a second VM never maps pages a first VM's GPU work uses (the importer falls back to its CPU path). Default 0.
+ */
+uint64_t nmx_gup_noshare_refused;
+extern int proc_selfpid(void);
+static int gup_noshare = -1;
+static int nmx_gup_noshare(void)
+{
+    if (gup_noshare < 0) {
+        int v = 0;
+        if (!PE_parse_boot_argn("nmxgupnoshare", &v, sizeof(v)))
+            v = 0;
+        gup_noshare = v ? 1 : 0;
+        printf("NullMoth xkpi: lnl-0075 nmxgupnoshare=%d (%s)\n", gup_noshare,
+               gup_noshare ? "pins of pages another process holds refused with EBUSY" : "pages shared between processes as before");
+    }
+    return gup_noshare;
+}
+static int gup_strict = -1;
+static int nmx_gup_strict(void)
+{
+    if (gup_strict < 0) {
+        int v = 0;
+        if (!PE_parse_boot_argn("nmxgupstrict", &v, sizeof(v)))
+            v = 0;
+        gup_strict = v ? 1 : 0;
+        printf("NullMoth xkpi: lnl-0073 nmxgupstrict=%d (%s)\n", gup_strict,
+               gup_strict ? "pins of port-owned pages refused with EFAULT" : "port-owned pages pinned as before");
+    }
+    return gup_strict;
+}
+
+/*
+ * Not plain RAM on the 9350 (16 GB): below 1 MB, [GSM base 0x68000000, 4 GB) = stolen memory + the MMIO hole
+ * (incl. the MSI window 0xfee00000), the firmware-reserved block 0x100000000-0x1026fffff, and anything above
+ * 0x4a0000000 (RAM ends near 0x49a700000).
+ */
+static int nmx_pa_nonram(uint64_t pa)
+{
+    return pa < 0x100000ULL || (pa >= 0x68000000ULL && pa < 0x102700000ULL) || pa >= 0x4a0000000ULL;
+}
+
+int nmx_gup_state(char *buf, unsigned len);
+int nmx_gup_state(char *buf, unsigned len)
+{
+    if (len == 0)
+        return 0;
+    int n = snprintf(buf, len, " gup=%llu/%llu/%llu/%llu/%llu/%llu/%llu/s%d/n%d:%llu",
+                     (unsigned long long)nmx_gup_pins, (unsigned long long)nmx_gup_ro,
+                     (unsigned long long)nmx_gup_nonram, (unsigned long long)nmx_gup_alias_pins,
+                     (unsigned long long)nmx_gup_alias_pages, (unsigned long long)nmx_gup_shared,
+                     (unsigned long long)nmx_gup_refused, gup_strict, gup_noshare,
+                     (unsigned long long)nmx_gup_noshare_refused);
+    return n < 0 ? 0 : (n >= (int)len ? (int)len - 1 : n);
+}
+
+int nmx_user_pages_pin_info(void *mm, uintptr_t start, int npages, int write, vm_page_t *pages,
+                            struct nmx_gup_info *gi);
 int nmx_user_pages_pin(void *mm, uintptr_t start, int npages, int write, vm_page_t *pages)
 {
+    return nmx_user_pages_pin_info(mm, start, npages, write, pages, NULL);
+}
+
+int nmx_user_pages_pin_info(void *mm, uintptr_t start, int npages, int write, vm_page_t *pages,
+                            struct nmx_gup_info *gi)
+{
+    struct nmx_gup_info local;
+    if (gi == NULL)
+        gi = &local;
+    bzero(gi, sizeof(*gi));
     if (npages <= 0)
         return 0;
+    (void)nmx_gup_strict();
+    (void)nmx_gup_noshare();
+    const int me = proc_selfpid();
     uint64_t *phys = malloc(sizeof(uint64_t) * (size_t)npages, M_NMXPAGE, M_WAITOK);
     struct user_pin *pin = malloc(sizeof(*pin), M_NMXPAGE, M_WAITOK | M_ZERO);
     struct pin_ref **refs = malloc(sizeof(*refs) * (size_t)npages, M_NMXPAGE, M_WAITOK | M_ZERO);
-    int err = ENOMEM, i;
+    int err = ENOMEM, i, ro = 0;
     if (phys == NULL || pin == NULL || refs == NULL)
         goto fail;
     for (i = 0; i < npages; i++)
         if ((refs[i] = malloc(sizeof(struct pin_ref), M_NMXPAGE, M_WAITOK)) == NULL)
             goto fail;
-    err = nmx_xnu_user_wire(mm, start, (size_t)npages, write, phys, &pin->handle);
+    err = nmx_xnu_user_wire(mm, start, (size_t)npages, write, phys, &pin->handle, &ro);
     if (err != 0)
         goto fail;
     for (i = 0; i < npages; i++) {
@@ -343,6 +532,8 @@ int nmx_user_pages_pin(void *mm, uintptr_t start, int npages, int write, vm_page
         if (pages[i] == NULL) {
             /* no record could be made: give back the pins already placed, then the wiring */
             pin->remaining = (u_int)i + 1;
+            pin->npages = 0;   /* lnl-0019: balance pin_put's counter update */
+            __atomic_fetch_add(&nmx_pin_live, 1, __ATOMIC_RELAXED);
             for (int k = 0; k < i; k++) {
                 __atomic_sub_fetch(&pages[k]->ref_count, 1, __ATOMIC_SEQ_CST);
                 pin_put(page_pop_pin(pages[k]));
@@ -356,7 +547,95 @@ int nmx_user_pages_pin(void *mm, uintptr_t start, int npages, int write, vm_page
             return -ENOMEM;
         }
     }
+    /* lnl-0073: classify what was wired */
+    {
+        uint64_t first_alias = 0;
+        u_int other = 0;           /* lnl-0075: pages another process has pinned */
+        int other_pid = 0;
+        gi->ro = (uint32_t)ro;
+        gi->pa_min = ~0ULL;
+        lck_spin_lock(pg_lock);
+        for (i = 0; i < npages; i++) {
+            uint64_t pa = phys[i];
+            if (pa < gi->pa_min)
+                gi->pa_min = pa;
+            if (pa > gi->pa_max)
+                gi->pa_max = pa;
+            if (i == 0 || pa != phys[i - 1] + PAGE_SIZE)
+                gi->runs++;
+            if (nmx_pa_nonram(pa))
+                gi->nonram++;
+            if (!(pages[i]->flags & PG_FICTITIOUS)) {
+                if (gi->alias++ == 0)
+                    first_alias = pa;
+            } else if (pages[i]->nmx_pins != NULL) {
+                gi->shared++;
+                for (struct pin_ref *r = pages[i]->nmx_pins; r != NULL; r = r->next)
+                    if (r->pin != NULL && r->pin->pid != me) {
+                        if (other++ == 0)
+                            other_pid = r->pin->pid;
+                        break;
+                    }
+            }
+        }
+        lck_spin_unlock(pg_lock);
+        __atomic_fetch_add(&nmx_gup_pins, 1, __ATOMIC_RELAXED);
+        if (ro)
+            __atomic_fetch_add(&nmx_gup_ro, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nmx_gup_nonram, (uint64_t)gi->nonram, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nmx_gup_shared, (uint64_t)gi->shared, __ATOMIC_RELAXED);
+        if (gi->nonram != 0) {
+            static u_int said_nonram;
+            if (__atomic_fetch_add(&said_nonram, 1, __ATOMIC_RELAXED) < 16)
+                printf("NullMoth xkpi: lnl-0073 user pin 0x%llx + %d pages: %u page(s) outside RAM, pa 0x%llx..0x%llx\n",
+                       (unsigned long long)start, npages, gi->nonram, (unsigned long long)gi->pa_min,
+                       (unsigned long long)gi->pa_max);
+        }
+        if (gi->alias != 0) {
+            static u_int said_alias;
+            __atomic_fetch_add(&nmx_gup_alias_pins, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&nmx_gup_alias_pages, (uint64_t)gi->alias, __ATOMIC_RELAXED);
+            if (gup_strict || __atomic_fetch_add(&said_alias, 1, __ATOMIC_RELAXED) < 16)
+                printf("NullMoth xkpi: lnl-0073 user pin 0x%llx + %d pages (%s): %u port-owned page(s), first pa 0x%llx%s\n",
+                       (unsigned long long)start, npages, write ? "write" : "read", gi->alias,
+                       (unsigned long long)first_alias, gup_strict ? " -> REFUSED (nmxgupstrict=1)" : "");
+            if (gup_strict) {
+                /* nothing placed on the records yet: release the wiring and the bookkeeping only */
+                __atomic_fetch_add(&nmx_gup_refused, 1, __ATOMIC_RELAXED);
+                nmx_xnu_user_unwire(pin->handle, 0);
+                for (i = 0; i < npages; i++) {
+                    free(refs[i], M_NMXPAGE);
+                    pages[i] = NULL;
+                }
+                free(refs, M_NMXPAGE);
+                free(pin, M_NMXPAGE);
+                free(phys, M_NMXPAGE);
+                return -EFAULT;
+            }
+        }
+        if (other != 0 && gup_noshare) {   /* lnl-0075 */
+            static u_int said_noshare;
+            uint64_t k = __atomic_add_fetch(&nmx_gup_noshare_refused, 1, __ATOMIC_RELAXED);
+            if (__atomic_fetch_add(&said_noshare, 1, __ATOMIC_RELAXED) < 16 || k % 1000 == 0)
+                printf("NullMoth xkpi: lnl-0075 user pin 0x%llx + %d pages by pid %d: %u page(s) pinned by pid %d -> REFUSED "
+                       "(nmxgupnoshare=1, %llu so far)\n", (unsigned long long)start, npages, me, other, other_pid,
+                       (unsigned long long)k);
+            nmx_xnu_user_unwire(pin->handle, 0);
+            for (i = 0; i < npages; i++) {
+                free(refs[i], M_NMXPAGE);
+                pages[i] = NULL;
+            }
+            free(refs, M_NMXPAGE);
+            free(pin, M_NMXPAGE);
+            free(phys, M_NMXPAGE);
+            return -EBUSY;
+        }
+    }
     pin->remaining = (u_int)npages;
+    pin->npages = (u_int)npages;
+    pin->pid = me;
+    __atomic_fetch_add(&nmx_pin_live, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&nmx_pin_pages, (int64_t)npages, __ATOMIC_RELAXED);
     for (i = 0; i < npages; i++) {
         refs[i]->pin = pin;
         lck_spin_lock(pg_lock);
@@ -383,8 +662,11 @@ bool vm_page_unwire_noq(vm_page_t m)
     /* a pinned user page: this put releases one pin (see nmx_user_pages_pin) */
     if ((m->flags & PG_FICTITIOUS) != 0 && m->nmx_pins != NULL) {
         struct user_pin *pin = page_pop_pin(m);
-        if (pin != NULL)
+        if (pin != NULL) {
+            if (pin->t_first_put == 0)
+                pin->t_first_put = mach_absolute_time();   /* lnl-0074 */
             pin_put(pin);
+        }
     }
     return __atomic_sub_fetch(&m->ref_count, 1, __ATOMIC_SEQ_CST) == 0 && m->object == NULL;
 }
@@ -546,6 +828,7 @@ vm_page_t nmx_phys_to_page(vm_paddr_t pa)
     m = reg_find_locked(pfn);
     if (m == NULL) {
         reg_insert_locked(&bk->pages[0], e);
+        __atomic_fetch_add(&nmx_pg_fict, 1, __ATOMIC_RELAXED);
         m = &bk->pages[0];
         bk = NULL;
         e = NULL;
@@ -745,14 +1028,48 @@ void pmap_invalidate_cache_pages(vm_page_t *pages, int count)
             pmap_invalidate_cache_range((vm_offset_t)pages[i]->nmx_kva, (vm_offset_t)pages[i]->nmx_kva + PAGE_SIZE);
 }
 
+/*
+ * lnl-0043: write a non-write-back page's lines out after writing it through the kernel's (always write-back) view,
+ * as nmx_clear_page does. TTM's ttm_pool_type_give zeroes every page it returns to a write-combined/uncached pool
+ * with pmap_zero_page; on Linux that page's direct map is itself WC (set_pages_wc), here it is not, so the zeroes
+ * stayed as dirty lines in the CPU cache. Pages taken back from such a pool skip the WB->WC transition (and its
+ * flush), so those lines were written back over the page's next contents (GPU page tables, scanout, WC user
+ * buffers) whenever the cache evicted them. nmx_zw_nonwb counts how often a non-write-back page came through here.
+ */
+volatile uint64_t nmx_zw_nonwb;
+volatile uint64_t nmx_pool_young, nmx_pool_reused;   /* lnl-0044: TTM pool takes refused (page resting) / reused */
+/* lnl-0055: per-GT GPU TLB invalidation seqnos (written by xe_gt_tlb_invalidation.c, read by ttm_pool.c's deferred
+ * page reuse) and the deferred-reuse state hook (set by ttm_pool.c, read by the evlog slot header / UDP sender) */
+volatile unsigned int nmx_tlbq_sent_seq[2], nmx_tlbq_recv_seq[2], nmx_tlbq_valid[2];
+volatile unsigned long long nmx_tlbq_sends;
+int (*nmx_dq_state_hook)(char *buf, unsigned int len);
 void pmap_copy_page(vm_page_t src, vm_page_t dst)
 {
     memcpy(dst->nmx_kva, src->nmx_kva, PAGE_SIZE);
+    if (dst->md.pat_mode != VM_MEMATTR_WRITE_BACK) {
+        __atomic_fetch_add(&nmx_zw_nonwb, 1, __ATOMIC_RELAXED);
+        pmap_invalidate_cache_range((vm_offset_t)dst->nmx_kva, (vm_offset_t)dst->nmx_kva + PAGE_SIZE);
+    }
 }
 
 void pmap_zero_page(vm_page_t m)
 {
     bzero(m->nmx_kva, PAGE_SIZE);
+    if (m->md.pat_mode != VM_MEMATTR_WRITE_BACK) {
+        __atomic_fetch_add(&nmx_zw_nonwb, 1, __ATOMIC_RELAXED);
+        pmap_invalidate_cache_range((vm_offset_t)m->nmx_kva, (vm_offset_t)m->nmx_kva + PAGE_SIZE);
+    }
+}
+
+/* LinuxKPI's clear_page (override/include/linux/page.h): zero, then write a non-write-back page's lines out */
+struct vm_page *nmx_kva_to_page(const void *va);
+void nmx_clear_page(void *va)
+{
+    bzero(va, PAGE_SIZE);
+    vm_page_t m = nmx_kva_to_page(va);
+    if (m != NULL && m->md.pat_mode != VM_MEMATTR_WRITE_BACK)
+        pmap_invalidate_cache_range((vm_offset_t)va & ~(vm_offset_t)PAGE_MASK,
+                                    ((vm_offset_t)va & ~(vm_offset_t)PAGE_MASK) + PAGE_SIZE);
 }
 
 /* ---- accounting --------------------------------------------------------------------------------------------------- */
@@ -801,4 +1118,120 @@ void nmx_page_fini(void)
     reg_table = NULL;
     lck_spin_free(pg_lock, nmx_lck_grp);
     pg_lock = NULL;
+}
+
+/*
+ * lnl-0020: GPU page-table entry check. Every address xe puts into a PPGTT or GGTT entry is looked up here before
+ * the GPU can use it: one of the port's live pages (ok), a pool page that is currently FREE (use after free),
+ * or an address the port never handed out (unknown: stolen memory / BAR are legitimate there, anything else is a
+ * wild address that can wedge the SoC with the IOMMU off). Counters plus the last anomalies for the heartbeat.
+ */
+uint64_t nmx_ptec_n[5];                /* 0 null, 1 ok, 2 free, 3 unknown, 4 fictitious unpinned */
+struct nmx_ptec_rec { uint64_t addr; uint32_t kind, level, why, ref; };
+struct nmx_ptec_rec nmx_ptec_last[8];
+uint32_t nmx_ptec_head;
+/* lnl-0042: the PTE check's classification of one physical address, for the page-table scanner (xe_pt.c):
+   0 null, 1 ok (live page, or IOMMU on), 2 FREE pool page, 3 unknown address, 4 fictitious page no longer pinned */
+/* lnl-0048: for a FREE page, how long ago (us) and who released it; 0 if not a free registered page */
+int nmx_pa_free_info(uint64_t pa, uint64_t *age_us, uint64_t *ra0, uint64_t *ra1);
+int nmx_pa_free_info(uint64_t pa, uint64_t *age_us, uint64_t *ra0, uint64_t *ra1)
+{
+    int ok = 0;
+    pa &= 0x0000fffffffff000ULL;
+    lck_spin_lock(pg_lock);
+    struct vm_page *m = reg_find_locked(pa >> PAGE_SHIFT);
+    if (m != NULL && (m->flags & 0x8000) && m->nmx_free_at) {
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time() - m->nmx_free_at, &ns);
+        *age_us = ns / 1000;
+        *ra0 = m->nmx_free_ra[0];
+        *ra1 = m->nmx_free_ra[1];
+        ok = 1;
+    }
+    lck_spin_unlock(pg_lock);
+    return ok;
+}
+
+int nmx_pa_state(uint64_t pa);
+int nmx_pa_state(uint64_t pa)
+{
+    extern int nmx_xnu_iommu_active(void);
+    pa &= 0x0000fffffffff000ULL;
+    if (pa == 0)
+        return 0;
+    if (nmx_xnu_iommu_active())
+        return 1;
+    int why;
+    lck_spin_lock(pg_lock);
+    struct vm_page *m = reg_find_locked(pa >> PAGE_SHIFT);
+    if (m == NULL)
+        why = 3;
+    else if (m->flags & 0x8000)
+        why = 2;
+    else if ((m->flags & PG_FICTITIOUS) && m->nmx_pins == NULL && m->ref_count <= 1)
+        why = 4;
+    else
+        why = 1;
+    lck_spin_unlock(pg_lock);
+    return why;
+}
+
+/*
+ * lnl-0076: GGTT PTEs (kind 4) are written for every page of a framebuffer at each pin (~5000 per flip), each check
+ * taking the global page lock: ~21% of a core in kernel_task. They are skipped (counted) unless boot-arg nmxptecfull=1.
+ */
+uint64_t nmx_ptec_ggtt_skipped;
+static int ptec_full = -1;
+void nmx_pte_check(uint64_t addr, int kind, int level);
+void nmx_pte_check(uint64_t addr, int kind, int level)
+{
+    uint64_t pa = addr & 0x0000fffffffff000ULL;
+    uint32_t why, ref = 0;
+    if (kind == 4) {
+        if (ptec_full < 0) {
+            int v = 0;
+            if (!PE_parse_boot_argn("nmxptecfull", &v, sizeof(v)))
+                v = 0;
+            ptec_full = v ? 1 : 0;
+            printf("NullMoth xkpi: lnl-0076 nmxptecfull=%d (GGTT PTE checks %s)\n", ptec_full, ptec_full ? "on" : "skipped");
+        }
+        if (!ptec_full) {
+            __atomic_fetch_add(&nmx_ptec_ggtt_skipped, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    if (pa == 0) {
+        __atomic_fetch_add(&nmx_ptec_n[0], 1, __ATOMIC_RELAXED);
+        return;
+    }
+    {   /* lnl-0021: with VT-d on, PTEs hold IOMMU addresses, not physical ones: the IOMMU checks them instead */
+        extern int nmx_xnu_iommu_active(void);
+        if (nmx_xnu_iommu_active()) {
+            __atomic_fetch_add(&nmx_ptec_n[1], 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    lck_spin_lock(pg_lock);
+    struct vm_page *m = reg_find_locked(pa >> PAGE_SHIFT);
+    if (m == NULL)
+        why = 3;
+    else {
+        ref = m->ref_count;
+        if (m->flags & 0x8000)
+            why = 2;
+        else if ((m->flags & PG_FICTITIOUS) && m->nmx_pins == NULL && ref <= 1)
+            why = 4;
+        else
+            why = 1;
+    }
+    lck_spin_unlock(pg_lock);
+    __atomic_fetch_add(&nmx_ptec_n[why], 1, __ATOMIC_RELAXED);
+    if (why >= 2) {
+        uint32_t i = __atomic_fetch_add(&nmx_ptec_head, 1, __ATOMIC_RELAXED) & 7;
+        nmx_ptec_last[i].addr = pa;
+        nmx_ptec_last[i].kind = (uint32_t)kind;
+        nmx_ptec_last[i].level = (uint32_t)level;
+        nmx_ptec_last[i].why = why;
+        nmx_ptec_last[i].ref = ref;
+    }
 }

@@ -20,6 +20,199 @@
 #include <sys/malloc.h>
 #include <sys/time.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
+
+/*
+ * lnl-0038: preemption-balance probes. An old NMXGPU build (0835721e) panicked "thread_invoke: preemption_level -1,
+ * possible cause: unlocking an unlocked mutex or spinlock" when xe_vm_bind_ioctl -> xe_bo_create -> dma_resv_wait
+ * blocked: an earlier unlock on that thread was unbalanced. xnu 25G342 keeps the level at %gs:0x58 (_disable_preemption
+ * is "incl %gs:0x58"; not linkable from a kext). Each driver entry point (ioctl, task, callout, interrupt handler)
+ * reads it before and after; a difference is recorded once per (site, function) in a fixed table (no allocation: a
+ * leak leaves preemption disabled) and reported from the event-log writer. A NEGATIVE result (extra unlock) is
+ * repaired back to the entry level so the thread does not panic at its next block; a positive one (still held) is
+ * only recorded.
+ */
+static inline int nmx_preempt_level(void)
+{
+    int v;
+    __asm__ volatile("movl %%gs:0x58, %0" : "=r"(v));
+    return v;
+}
+
+struct nmx_pv {
+    volatile uint32_t site;      /* 0 = free; written last */
+    int before, after;
+    uintptr_t what, work;
+    volatile uint32_t count;
+    volatile uint32_t logged;
+};
+#define NMX_PV_MAX 32
+static struct nmx_pv nmx_pv_tab[NMX_PV_MAX];
+static volatile uint32_t nmx_pv_used, nmx_pv_total, nmx_pv_repaired;
+
+int nmx_preempt_enter(void)
+{
+    return nmx_preempt_level();
+}
+
+void nmx_preempt_exit(int before, uint32_t site, uintptr_t what, uintptr_t work)
+{
+    int after = nmx_preempt_level();
+    if (__predict_true(after == before))
+        return;
+    __sync_fetch_and_add(&nmx_pv_total, 1);
+    if (after < before) {
+        for (int i = after; i < before; i++)
+            __asm__ volatile("incl %%gs:0x58" ::: "memory");
+        __sync_fetch_and_add(&nmx_pv_repaired, 1);
+    }
+    uint32_t n = nmx_pv_used < NMX_PV_MAX ? nmx_pv_used : NMX_PV_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        struct nmx_pv *e = &nmx_pv_tab[i];
+        if (e->site == site && e->what == what && e->work == work) {
+            __sync_fetch_and_add(&e->count, 1);
+            return;
+        }
+    }
+    uint32_t i = __sync_fetch_and_add(&nmx_pv_used, 1);
+    if (i >= NMX_PV_MAX)
+        return;
+    struct nmx_pv *e = &nmx_pv_tab[i];
+    e->before = before;
+    e->after = after;
+    e->what = what;
+    e->work = work;
+    e->count = 1;
+    __sync_synchronize();
+    e->site = site;
+}
+
+/* header suffix for the event log: total imbalances / repaired */
+int nmx_preempt_state(char *buf, unsigned len)
+{
+    return snprintf(buf, len, " pv=%u/%u", nmx_pv_total, nmx_pv_repaired);
+}
+
+/* one line per new table entry; offsets are relative to nmx_preempt_exit for atos (-l <kext base>) */
+int nmx_preempt_next_line(char *buf, unsigned len)
+{
+    static const char *const names[] = { "?", "ioctl", "task", "callout", "irq", "intr-filter", "intr-handler" };
+    uint32_t n = nmx_pv_used < NMX_PV_MAX ? nmx_pv_used : NMX_PV_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        struct nmx_pv *e = &nmx_pv_tab[i];
+        if (e->site == 0 || e->logged)
+            continue;
+        e->logged = 1;
+        uintptr_t base = (uintptr_t)nmx_preempt_exit;
+        return snprintf(buf, len, "pv site=%s what=0x%lx (exit%+ld) work=0x%lx (exit%+ld) level %d -> %d%s\n",
+                        e->site < 7 ? names[e->site] : "?", (unsigned long)e->what, (long)(e->what - base),
+                        (unsigned long)e->work, e->work ? (long)(e->work - base) : 0L, e->before, e->after,
+                        e->after < e->before ? " REPAIRED" : " LEAKED");
+    }
+    return 0;
+}
+
+extern void linux_work_fn(void *context, int pending);
+
+/*
+ * lnl-0040: per-CPU in-flight GPU register access. nmx_mmio_begin stores (register, kind, start, caller) in the
+ * current CPU's slot and returns a token; nmx_mmio_end clears that slot if the token still matches (a thread that
+ * moved CPUs mid-access leaves a stale slot, which the next access on that CPU overwrites). The event-log writer
+ * reports any slot older than 1 ms, plus the longest access completed so far.
+ */
+extern int cpu_number(void);
+#define NMX_MM_CPUS 64
+struct nmx_mm_slot {
+    volatile uint32_t seq;      /* 0 = idle */
+    uint32_t addr;
+    uint32_t kind;              /* 0 r32, 1 r8, 2 r16, 3 w32 */
+    uint64_t t0;
+    uintptr_t caller;
+};
+static struct nmx_mm_slot nmx_mm[NMX_MM_CPUS];
+static volatile uint32_t nmx_mm_seq;
+static volatile uint64_t nmx_mm_max_ns;
+static volatile uint32_t nmx_mm_max_addr;
+static volatile uintptr_t nmx_mm_max_caller;
+
+unsigned int nmx_mmio_begin(uint32_t addr, int kind, void *caller)
+{
+    int c = cpu_number();
+    if ((unsigned)c >= NMX_MM_CPUS)
+        return 0;
+    uint32_t s = (__sync_add_and_fetch(&nmx_mm_seq, 1) & 0xFFFFFFu) | 1u;
+    struct nmx_mm_slot *e = &nmx_mm[c];
+    e->addr = addr;
+    e->kind = (uint32_t)kind;
+    e->caller = (uintptr_t)caller;
+    e->t0 = mach_absolute_time();
+    __asm__ volatile("" ::: "memory");
+    e->seq = s;
+    return ((unsigned)c << 24) | s;
+}
+
+void nmx_mmio_end(unsigned int token)
+{
+    if (token == 0)
+        return;
+    struct nmx_mm_slot *e = &nmx_mm[token >> 24];
+    if (e->seq != (token & 0xFFFFFFu))
+        return;
+    uint64_t d = mach_absolute_time() - e->t0;
+    e->seq = 0;
+    if (__predict_false(d > nmx_mm_max_ns)) {   /* abs units; converted when reported */
+        nmx_mm_max_ns = d;
+        nmx_mm_max_addr = e->addr;
+        nmx_mm_max_caller = e->caller;
+    }
+}
+
+/* " mm=<max us>@<reg>/<caller off>" then " MM<cpu>=<reg>/<kind>/<ms>/<caller off>" for each access in flight > 1 ms */
+int nmx_mmio_state(char *buf, unsigned len)
+{
+    uint64_t now = mach_absolute_time(), ns;
+    uintptr_t base = (uintptr_t)nmx_preempt_exit;
+    absolutetime_to_nanoseconds(nmx_mm_max_ns, &ns);
+    int n = snprintf(buf, len, " mm=%llu@%x/%+ld", (unsigned long long)(ns / 1000), nmx_mm_max_addr,
+                     nmx_mm_max_caller ? (long)(nmx_mm_max_caller - base) : 0L);
+    for (int c = 0; c < NMX_MM_CPUS && n > 0 && (unsigned)n < len; c++) {
+        struct nmx_mm_slot *e = &nmx_mm[c];
+        uint32_t s = e->seq;
+        uint64_t t0 = e->t0;
+        if (s == 0 || now <= t0)
+            continue;
+        absolutetime_to_nanoseconds(now - t0, &ns);
+        if (ns < 1000000ull || e->seq != s)
+            continue;
+        n += snprintf(buf + n, len - (unsigned)n, " MM%d=%x/%u/%llu/%+ld", c, e->addr, e->kind,
+                      (unsigned long long)(ns / 1000000ull), (long)(e->caller - base));
+    }
+    return n;
+}
+
+/* lnl-0052: for the live UDP telemetry: EVERY in-flight access with its age in us (no 1 ms filter) */
+int nmx_mmio_state_all(char *buf, unsigned len)
+{
+    uint64_t now = mach_absolute_time(), ns;
+    uintptr_t base = (uintptr_t)nmx_preempt_exit;
+    int n = 0;
+    if (len) buf[0] = 0;
+    for (int c = 0; c < NMX_MM_CPUS && n >= 0 && (unsigned)n < len; c++) {
+        struct nmx_mm_slot *e = &nmx_mm[c];
+        uint32_t s = e->seq;
+        uint64_t t0 = e->t0;
+        if (s == 0)
+            continue;
+        ns = 0;
+        if (now > t0)
+            absolutetime_to_nanoseconds(now - t0, &ns);
+        if (e->seq != s)
+            continue;
+        n += snprintf(buf + n, len - (unsigned)n, " M%d=%x/%u/%lluus/%+ld", c, e->addr, e->kind,
+                      (unsigned long long)(ns / 1000ull), (long)(e->caller - base));
+    }
+    return n;
+}
 
 MALLOC_DEFINE(M_TASKQUEUE, "taskqueue", "Task queues");
 
@@ -89,8 +282,11 @@ static void softclock_thread(void *arg, wait_result_t wr)
                 if (c->c_gen != gen)
                     run = 0;
             }
-            if (run)
+            if (run) {
+                int pl = nmx_preempt_enter();
                 fn(a);
+                nmx_preempt_exit(pl, 3, (uintptr_t)fn, 0);
+            }
             if (lk && (!run || !retunlocked))
                 nmx_lock_drop(lk);
             lck_spin_lock(cc_lock);
@@ -277,7 +473,14 @@ static void taskqueue_run_locked(struct taskqueue *q)
         q->tq_running = t;
         q->tq_running_n++;
         mtx_unlock(&q->tq_mutex);
-        t->ta_func(t->ta_context, pending);
+        {
+            /* lnl-0038: a LinuxKPI work item runs inside linux_work_fn: name its func (struct work_struct: task, wq, func) */
+            uintptr_t wf = t->ta_func == linux_work_fn
+                ? *(uintptr_t *)((char *)t->ta_context + sizeof(struct task) + sizeof(void *)) : 0;
+            int pl = nmx_preempt_enter();
+            t->ta_func(t->ta_context, pending);
+            nmx_preempt_exit(pl, 2, (uintptr_t)t->ta_func, wf);
+        }
         mtx_lock(&q->tq_mutex);
         q->tq_running_n--;
         q->tq_running = NULL;

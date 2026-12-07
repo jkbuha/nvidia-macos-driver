@@ -100,6 +100,15 @@ linux_alloc_pages(gfp_t flags, unsigned int order)
 	unsigned long npages = 1UL << order;
 	int req = VM_ALLOC_WIRED;
 
+	/*
+	 * __GFP_NORETRY marks an opportunistic higher order: TTM asks for 4 MB, then 2 MB, ... before taking single
+	 * pages. xnu has no cheap contiguous attempt. Every contiguous allocation walks physical memory under the
+	 * page-queue lock, and once memory is fragmented a 2-4 MB walk fails after ~350 ms (vm/guest/tools/gemlat: an
+	 * 8 MB BO took 740 ms, and WindowServer's frames waited on it). Refuse those orders, so the caller falls back
+	 * to single pages from the chunk pool.
+	 */
+	if (order > 0 && (flags & __GFP_NORETRY) != 0)
+		return (NULL);
 	if ((flags & M_ZERO) != 0)
 		req |= VM_ALLOC_ZERO;
 	if (order == 0 && (flags & GFP_DMA32) == 0)

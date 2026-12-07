@@ -5,7 +5,7 @@ X=$NULLMOTH_BUILD_ROOT/build/gpu-src/xkpi
 V=$NULLMOTH_BUILD_ROOT/build/gpu-src/linux-6.14
 cd "$X" || exit 1
 mkdir -p obj-npu logs-npu override/npu && rm -f logs-npu/*.log logs-npu/*.failed
-/opt/homebrew/bin/python3 fork_npu.py "$V" npu-src $NULLMOTH_BUILD_ROOT/build/gpu-src/linux || exit 1
+/usr/bin/python3 fork_npu.py "$V" npu-src $NULLMOTH_BUILD_ROOT/build/gpu-src/linux || exit 1
 # ivpu_debugfs.c and ivpu_coredump.c: debugfs and devcoredump do not exist on macOS (their headers stub them)
 ls npu-src/ivpu/*.c npu-src/drm_accel.c npu-src/drm_gem_shmem_helper.c | grep -v "ivpu_debugfs.c\|ivpu_coredump.c" > srcs-npu.txt
 # AMD XDNA: built separately per file with NMX_XDNA (its own include paths); listed after ivpu

@@ -40,7 +40,9 @@ static int g_major = -1;
 static IOLock *g_lock;
 static void *g_node_cookie[NODE_MINORS];       /* node minor -> LinuxKPI cookie (struct cdev *) */
 static void *g_node_handle[NODE_MINORS];       /* devfs node handles */
+static char g_node_name[NODE_MINORS][32];      /* devfs path of each node ("dri/renderD128"), for the user client */
 static uint16_t g_open_node[OPEN_MINOR_MAX];   /* open minor -> node minor + 1 (0 = free) */
+static uint8_t g_open_active[OPEN_MINOR_MAX];  /* 1 while an open() of that minor succeeded and is not closed */
 static int g_open_next = NODE_MINORS;
 
 /* ---- clone minors ------------------------------------------------------------------------------------------------- */
@@ -62,7 +64,15 @@ static int clone_minor(dev_t dev, int action)
         IOLockUnlock(g_lock);
         return -1;
     }
-    /* DEVFS_CLONE_FREE: the open minor is released by close() */
+    /*
+     * DEVFS_CLONE_FREE: devfs is done with this minor's vnode. Every lookup clones (a stat() of a node allocates a
+     * minor without opening it), so a minor that was never opened - or already closed - is released here; otherwise
+     * stat()s leaked minors until the table ran out. An open minor is released by close(), which comes first.
+     */
+    IOLockLock(g_lock);
+    if (node >= NODE_MINORS && node < OPEN_MINOR_MAX && !g_open_active[node])
+        g_open_node[node] = 0;
+    IOLockUnlock(g_lock);
     return 0;
 }
 
@@ -82,6 +92,30 @@ static void *cookie_for_open(int m, int *node_out)
 
 /* ---- entry points ------------------------------------------------------------------------------------------------- */
 
+/*
+ * A driver call must hand the thread back with interrupts enabled. A thread that returned to user space with them
+ * off died at exit (workq_exit -> "unsafe thread_call_cancel_wait"). Check RFLAGS.IF after every entry point, name
+ * the call that left it clear, and turn interrupts back on.
+ */
+static inline bool irqs_on(void)
+{
+    unsigned long fl;
+    __asm__ __volatile__("pushfq; popq %0" : "=r"(fl));
+    return (fl & 0x200) != 0;
+}
+
+extern "C" void nmx_crit_debug(int *nest, int *saved, void **who, void **self);
+static void irq_check(const char *what, unsigned long cmd)
+{
+    if (!irqs_on()) {
+        int nest, saved; void *who, *self;
+        nmx_crit_debug(&nest, &saved, &who, &self);
+        IOLog("NullMoth devfs: IRQ LEAK: %s (cmd 0x%lx) returned with interrupts disabled (crit nest %d saved %d "
+              "who %p, nmx_critical_enter at %p); re-enabling\n", what, cmd, nest, saved, who, self);
+        __asm__ __volatile__("sti" ::: "memory");
+    }
+}
+
 static int nmx_open(dev_t dev, int flags, int devtype, struct proc *p)
 {
     int m = minor(dev);
@@ -89,11 +123,13 @@ static int nmx_open(dev_t dev, int flags, int devtype, struct proc *p)
     if (cookie == nullptr)
         return ENXIO;
     int err = nmx_cdev_open(cookie, m, flags);
-    if (err) {
-        IOLockLock(g_lock);
+    irq_check("open", 0);
+    IOLockLock(g_lock);
+    if (err)
         g_open_node[m] = 0;
-        IOLockUnlock(g_lock);
-    }
+    else
+        g_open_active[m] = 1;
+    IOLockUnlock(g_lock);
     return err;
 }
 
@@ -101,16 +137,21 @@ static int nmx_close(dev_t dev, int flags, int devtype, struct proc *p)
 {
     int m = minor(dev);
     int err = nmx_cdev_close(m, flags);
+    irq_check("close", 0);
     IOLockLock(g_lock);
-    if (m >= NODE_MINORS && m < OPEN_MINOR_MAX)
+    if (m >= NODE_MINORS && m < OPEN_MINOR_MAX) {
         g_open_node[m] = 0;
+        g_open_active[m] = 0;
+    }
     IOLockUnlock(g_lock);
     return err;
 }
 
 static int nmx_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p)
 {
-    return nmx_cdev_ioctl(minor(dev), cmd, data, fflag);
+    int err = nmx_cdev_ioctl(minor(dev), cmd, data, fflag);
+    irq_check("ioctl", cmd);
+    return err;
 }
 
 /*
@@ -128,6 +169,7 @@ static int nmx_read(dev_t dev, struct uio *uio, int ioflag)
     user_size_t len = uio_curriovlen(uio);
     size_t done = 0;
     int err = nmx_cdev_read(minor(dev), (uint64_t)base, (size_t)len, &done, (ioflag & IO_NDELAY) ? 1 : 0);
+    irq_check("read", 0);
     if (done > 0)
         uio_update(uio, (user_size_t)done);
     return err;
@@ -211,8 +253,10 @@ extern "C" void *nmx_xnu_devfs_make(const char *path, uint32_t uid, uint32_t gid
     IOLockLock(g_lock);
     if (h == nullptr)
         g_node_cookie[node] = nullptr;
-    else
+    else {
         g_node_handle[node] = h;
+        strlcpy(g_node_name[node], path, sizeof(g_node_name[node]));
+    }
     IOLockUnlock(g_lock);
     return h;
 }
@@ -315,4 +359,45 @@ extern "C" void nmx_xnu_unmap_user(void *handle)
     }
     um->map->release();
     IODelete(um, UserMap, 1);
+}
+
+/*
+ * The DRM user client (xnu/nmx_drmuc.cpp): sandboxed processes (WindowServer) may open a DRM node read-only but not
+ * issue ioctls on it, while IOKit user clients named IOAccel* are allowed. Each client is one open of a node, made and
+ * driven through the same entry points as an open of the device file.
+ */
+extern "C" int nmx_xnu_uc_open(const char *path, int *open_minor)
+{
+    *open_minor = -1;
+    if (g_major < 0)
+        return ENXIO;
+    int node = -1;
+    IOLockLock(g_lock);
+    for (int i = 0; i < NODE_MINORS; i++)
+        if (g_node_cookie[i] != nullptr && strcmp(g_node_name[i], path) == 0) { node = i; break; }
+    IOLockUnlock(g_lock);
+    if (node < 0)
+        return ENOENT;
+    int m = clone_minor(makedev(g_major, node), DEVFS_CLONE_ALLOC);
+    if (m < 0)
+        return ENFILE;
+    int err = nmx_open(makedev(g_major, m), FREAD | FWRITE, 0, nullptr);
+    if (err == 0)
+        *open_minor = m;
+    return err;
+}
+
+extern "C" int nmx_preempt_enter(void);   /* lnl-0038, bsdcompat/src/nmx_task.c */
+extern "C" void nmx_preempt_exit(int before, uint32_t site, uintptr_t what, uintptr_t work);
+extern "C" int nmx_xnu_uc_ioctl(int open_minor, unsigned long cmd, void *data)
+{
+    int pl = nmx_preempt_enter();
+    int err = nmx_ioctl(makedev(g_major, open_minor), cmd, (caddr_t)data, FREAD | FWRITE, nullptr);
+    nmx_preempt_exit(pl, 1, (uintptr_t)cmd, 0);
+    return err;
+}
+
+extern "C" void nmx_xnu_uc_close(int open_minor)
+{
+    nmx_close(makedev(g_major, open_minor), FREAD | FWRITE, 0, nullptr);
 }

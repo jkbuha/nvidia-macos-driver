@@ -43,4 +43,6 @@ struct nmx_drm_sysfs_get {
 #define NMX_DRM_IOCTL_SYSFS_GET _IOWR('N', 0x42, struct nmx_drm_sysfs_get)
 /* writes 'len' bytes of 'value' to the attribute (root only, and only a writable attribute, as on Linux) */
 #define NMX_DRM_IOCTL_SYSFS_PUT _IOW('N', 0x43, struct nmx_drm_sysfs_get)
+/* prints the driver state (GuC, exec queues and what each waits on, hw fences) to the kernel log; vm tools/nmxdump */
+#define NMX_DRM_IOCTL_DEBUG_DUMP _IO('N', 0x44)
 #endif

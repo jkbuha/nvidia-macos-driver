@@ -139,9 +139,11 @@ void *memrchr(const void *s, int c, size_t n)
     return NULL;
 }
 
+void nmx_flight_vlog(const char *fmt, va_list ap);    /* xnu/nmx_flight.cpp: IOLog, plus the flight recorder */
+
 int nmx_vprintf(const char *fmt, va_list ap)
 {
-    IOLogv(fmt, ap);
+    nmx_flight_vlog(fmt, ap);
     return 0;
 }
 

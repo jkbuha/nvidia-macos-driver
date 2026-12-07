@@ -8,6 +8,7 @@
  */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMultiMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
 #include "nmx_xnu.h"
@@ -106,8 +107,29 @@ extern "C" void *nmx_xnu_map_pages(const uint64_t *pages, size_t npages, int cac
             n++;
         }
     }
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRanges(ranges, (UInt32)n,
-                                 kIODirectionInOut | kIOMemoryTypePhysical64, nullptr);
+    /*
+     * One physical descriptor per range, mapped back to back by an IOMultiMemoryDescriptor. A single multi-range
+     * kIOMemoryTypePhysical64 descriptor mapped only its first range into the kernel: xe's LRC copy (xe_lrc_init)
+     * faulted on the first page past the first physically contiguous run of a 9-page BO.
+     */
+    IOMemoryDescriptor *md = nullptr;
+    IOMemoryDescriptor **parts = (IOMemoryDescriptor **)IOMalloc(sizeof(*parts) * n);
+    size_t made = 0;
+    if (parts != nullptr) {
+        for (; made < n; made++) {
+            parts[made] = IOMemoryDescriptor::withAddressRanges(&ranges[made], 1,
+                              kIODirectionInOut | kIOMemoryTypePhysical64, nullptr);
+            if (parts[made] == nullptr)
+                break;
+        }
+        if (made == n)
+            md = n == 1 ? parts[0] : IOMultiMemoryDescriptor::withDescriptors(parts, (UInt32)n, kIODirectionInOut, false);
+        if (md != nullptr && n == 1)
+            md->retain();
+        for (size_t i = 0; i < made; i++)
+            parts[i]->release();
+        IOFree(parts, sizeof(*parts) * n);
+    }
     IOFree(ranges, sizeof(IOAddressRange) * npages);
     if (md == nullptr)
         return nullptr;

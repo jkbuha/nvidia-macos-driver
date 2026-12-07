@@ -137,6 +137,12 @@ int lkpi_set_pages_attr(struct page *page, int numpages, vm_memattr_t ma);
  * clear_page() is called on kmem allocated page addresses, thus zeros a page
  * not a 'struct page'.  Really belongs into <asm/page.h>.
  */
-#define	clear_page(_pa)		memset(_pa, 0, PAGE_SIZE)
+/*
+ * macOS port: a write-combined or uncached page is zeroed through the kernel's write-back view (TTM clears pages it
+ * takes back into its pool with clear_page(page_address(p))), so the lines are written out of the CPU cache before
+ * they can land on top of what the GPU or a write-combined user mapping wrote later (bsdcompat/src/nmx_page.c).
+ */
+void nmx_clear_page(void *va);
+#define	clear_page(_pa)		nmx_clear_page(_pa)
 
 #endif	/* _LINUXKPI_LINUX_PAGE_H_ */

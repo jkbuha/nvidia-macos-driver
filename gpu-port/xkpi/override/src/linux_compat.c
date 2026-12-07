@@ -557,6 +557,8 @@ linux_drop_fop(struct linux_cdev *ldev)
 	__retval;				\
 })
 
+void nmx_drm_file_opened(void *filp, int pid);	/* nmx_fb_bridge.c (MeowXE3) */
+
 static int
 linux_dev_fdopen(struct cdev *dev, int fflags, struct thread *td,
     struct file *file)
@@ -589,6 +591,9 @@ linux_dev_fdopen(struct cdev *dev, int fflags, struct thread *td,
 			kfree(filp);
 			return (error);
 		}
+		/* MeowXE3: a DRM client is labelled with its process (as on Linux), not the opening thread */
+		if (td != NULL && td->td_proc != NULL)
+			nmx_drm_file_opened(filp, td->td_proc->p_pid);
 	}
 
 	/* hold on to the vnode - used for fstat() */

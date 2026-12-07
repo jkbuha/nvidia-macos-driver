@@ -19,6 +19,45 @@
 #include "xe_hmm.h"
 #include "xe_vm.h"
 #include "xe_bo.h"
+#include "xe_pat.h"
+#include "xe_device.h"
+
+/* lnl-0073: bsdcompat/src/nmx_page.c (same layout there) */
+struct nmx_gup_info {
+	u64 pa_min, pa_max;
+	u32 runs, nonram, alias, shared, ro;
+};
+int nmx_user_pages_pin_info(void *mm, uintptr_t start, int npages, int write, struct page **pages,
+			    struct nmx_gup_info *gi);
+void nmx_ev(char type, u32 a, u64 b, u64 c);
+extern int proc_selfpid(void);
+
+/*
+ * lnl-0075: boot-arg nmxguppat=<index> puts every userptr VMA's PTEs on that PAT index instead of the one userspace
+ * asked for (ANV: 1 = 1-way coherent, L3 WB). Only an index with at least 1-way coherency is taken (userptr needs it):
+ * on Xe2 e.g. 2 = 2-way WB, 4 = 1-way L3 UC/L4 WB, 5 = 1-way UC, 7 = 2-way L3 UC/L4 WB. Default -1 = unchanged.
+ */
+extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+static int nmx_guppat = -2;
+static void nmx_userptr_pat(struct xe_vma *vma, struct xe_device *xe)
+{
+	if (nmx_guppat == -2) {
+		/* lnl-0076: Xe2 defaults to PAT 5 (1-way coherent, L3 UC, L4 UC): with ANV's PAT 1 (L3 WB) two VMs
+		 * reading/writing the same userptr pages froze the 9350; PAT 5 ran clean. nmxguppat=-1 = userspace's index. */
+		int v = GRAPHICS_VER(xe) >= 20 ? 5 : -1;
+
+		if (!PE_parse_boot_argn("nmxguppat", &v, sizeof(v)))
+			v = GRAPHICS_VER(xe) >= 20 ? 5 : -1;
+		if (v >= 0 && (v >= xe->pat.n_entries || !xe_pat_index_get_coh_mode(xe, (u16)v))) {
+			printk("NullMoth xe: lnl-0075 nmxguppat=%d refused (not a coherent PAT index), keeping userspace's\n", v);
+			v = -1;
+		}
+		nmx_guppat = v;
+		printk("NullMoth xe: lnl-0076 nmxguppat=%d (%s)\n", v, v >= 0 ? "userptr PTEs forced to this PAT index" : "userptr PAT as requested");
+	}
+	if (nmx_guppat >= 0)
+		vma->pat_index = (u16)nmx_guppat;
+}
 
 static enum dma_data_direction userptr_dir(struct xe_vma *vma)
 {
@@ -75,6 +114,7 @@ int xe_hmm_userptr_populate_range(struct xe_userptr_vma *uvma, bool is_mm_mmap_l
 	unsigned int i;
 	long pinned;
 	int ret;
+	struct nmx_gup_info gi = {};
 
 	if (vma->gpuva.flags & XE_VMA_DESTROYED)
 		return 0;
@@ -95,8 +135,30 @@ int xe_hmm_userptr_populate_range(struct xe_userptr_vma *uvma, bool is_mm_mmap_l
 		ret = -EFAULT;
 		goto free_pages;
 	}
-	pinned = get_user_pages_remote(NULL, mm, start, npages, write ? FOLL_WRITE : 0, pages, NULL);
+	/* lnl-0073: the port's pin directly (what get_user_pages_remote calls), keeping what it found */
+	pinned = nmx_user_pages_pin_info(mm, start, (int)npages, write, pages, &gi);
 	mmput(mm);
+	if (pinned >= 0)
+		nmx_userptr_pat(vma, vm->xe);	/* lnl-0075: before any PTE of this VMA is written */
+	{
+		u16 pat = vma->pat_index;
+		u64 c = (u64)npages | ((u64)pat << 32) | ((u64)xe_pat_index_get_coh_mode(vm->xe, pat) << 40) |
+			((u64)gi.ro << 48) | ((u64)write << 52) | (pinned < 0 ? 1ULL << 56 : 0);
+
+		/* P: a = pid, b = user address, c = npages | pat<<32 | coh<<40 | ro<<48 | write<<52 | failed<<56;
+		 * p: a = physical runs, b = lowest PA, c = highest PA; q: a = pages outside RAM, b = port-owned pages
+		 * (alias), c = pages already pinned elsewhere */
+		nmx_ev('P', (u32)proc_selfpid(), start, c);
+		if (pinned >= 0) {
+			nmx_ev('p', gi.runs, gi.pa_min, gi.pa_max);
+			nmx_ev('q', gi.nonram, gi.alias, gi.shared);
+		} else {
+			nmx_ev('q', gi.nonram, gi.alias, gi.shared);	/* refused (nmxgupstrict / nmxgupnoshare) or failed */
+		}
+	}
+	if (pinned < 0 || (unsigned long)pinned != npages)
+		printf("xe userptr: pinning 0x%llx + %lu pages (%s) failed: %ld\n", (unsigned long long)start, npages,
+		       write ? "write" : "read", pinned);
 	if (pinned < 0) {
 		ret = pinned;
 		goto free_pages;

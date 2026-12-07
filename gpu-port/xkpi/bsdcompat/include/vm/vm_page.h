@@ -24,6 +24,9 @@ struct vm_page {
     } plinks;
     void *nmx_lkpi;                 /* LinuxKPI per-page data (struct page private) */
     void *nmx_pins;                 /* user-page pins this page is held by (see nmx_user_pages_pin) */
+    uint64_t nmx_freed_at;          /* lnl-0022: when it entered the free quarantine (mach_absolute_time) */
+    uint64_t nmx_free_at;           /* lnl-0048: when vm_page_free released it (mach_absolute_time) */
+    uint64_t nmx_free_ra[2];        /* lnl-0048: who released it (return addresses) */
 };
 TAILQ_HEAD(pglist, vm_page);
 #define PG_FICTITIOUS 0x0004

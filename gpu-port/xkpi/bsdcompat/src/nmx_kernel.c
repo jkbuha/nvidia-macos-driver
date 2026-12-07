@@ -78,6 +78,7 @@ struct nmx_thread_rec {
     struct thread td;               /* first member: a struct thread * is a struct nmx_thread_rec * */
     struct nmx_thread_rec *next;
     int transient;                  /* created by a system-call entry; freed when that entry returns */
+    uint64_t xtid;                  /* xnu's thread id (thread_tid): unique, unlike the thread_t a later thread can reuse */
 };
 static struct nmx_thread_rec *nmx_threads[NMX_THREAD_BUCKETS];
 static lck_spin_t *nmx_thread_lock;
@@ -100,14 +101,35 @@ static unsigned bucket_of(const void *p, unsigned n)
     return (unsigned)((v >> 4) ^ (v >> 12)) & (n - 1);
 }
 
+/*
+ * A record is keyed by xnu's proc pointer, which a later process can be allocated at once the first one is gone (a
+ * relaunched WindowServer was): a record whose pid differs belongs to a dead process and is unlinked, so the new
+ * process starts clean. Its p_lkpi_mm named the dead task, and wiring user pages through that task's destroyed map
+ * panicked in vm_map_copy_extract. The stale record itself stays allocated: objects of the dead process may still
+ * point at it (records were never freed before either).
+ */
+static pid_t nmx_proc_unlink_stale(unsigned b, void *xnu, pid_t pid)
+{
+    pid_t stale = 0;
+    for (struct nmx_proc_rec **pp = &nmx_procs[b]; *pp; ) {
+        if ((*pp)->xnu == xnu && (*pp)->p.p_pid != pid) {
+            stale = (*pp)->p.p_pid;
+            *pp = (*pp)->next;
+        } else
+            pp = &(*pp)->next;
+    }
+    return stale;
+}
+
 static struct proc *nmx_proc_for(void *xnu)
 {
     if (xnu == NULL)
         return nmx_kernproc;
+    const pid_t pid = proc_pid(xnu);
     unsigned b = bucket_of(xnu, NMX_PROC_BUCKETS);
     lck_spin_lock(nmx_thread_lock);
     for (struct nmx_proc_rec *r = nmx_procs[b]; r; r = r->next)
-        if (r->xnu == xnu) { lck_spin_unlock(nmx_thread_lock); return &r->p; }
+        if (r->xnu == xnu && r->p.p_pid == pid) { lck_spin_unlock(nmx_thread_lock); return &r->p; }
     lck_spin_unlock(nmx_thread_lock);
 
     struct nmx_proc_rec *nr = IOMallocZero(sizeof(*nr));
@@ -115,15 +137,18 @@ static struct proc *nmx_proc_for(void *xnu)
         return nmx_kernproc;
     nr->xnu = xnu;
     nr->p.nmx_xnu = xnu;
-    nr->p.p_pid = proc_pid(xnu);
+    nr->p.p_pid = pid;
     proc_name(nr->p.p_pid, nr->p.p_comm, sizeof(nr->p.p_comm));
 
     lck_spin_lock(nmx_thread_lock);
     for (struct nmx_proc_rec *r = nmx_procs[b]; r; r = r->next)
-        if (r->xnu == xnu) { lck_spin_unlock(nmx_thread_lock); IOFree(nr, sizeof(*nr)); return &r->p; }
+        if (r->xnu == xnu && r->p.p_pid == pid) { lck_spin_unlock(nmx_thread_lock); IOFree(nr, sizeof(*nr)); return &r->p; }
+    const pid_t stale = nmx_proc_unlink_stale(b, xnu, pid);
     nr->next = nmx_procs[b];
     nmx_procs[b] = nr;
     lck_spin_unlock(nmx_thread_lock);
+    if (stale)
+        printf("NullMoth xkpi: pid %d took over the process record of exited pid %d - a fresh record\n", pid, stale);
     return &nr->p;
 }
 
@@ -137,22 +162,47 @@ pid_t nmx_proc_pid(struct proc *p)
     return p ? p->p_pid : 0;
 }
 
-static struct nmx_thread_rec *nmx_thread_find(thread_t xt)
+static struct nmx_thread_rec *nmx_thread_find(thread_t xt, uint64_t xtid)
 {
     unsigned b = bucket_of(xt, NMX_THREAD_BUCKETS);
     for (struct nmx_thread_rec *r = nmx_threads[b]; r; r = r->next)
-        if (r->td.td_xnu == xt)
+        if (r->td.td_xnu == xt && r->xtid == xtid)
             return r;
     return NULL;
+}
+
+/*
+ * User threads keep their record (and LinuxKPI's task_struct, which holds the process's mm) after they exit: nothing
+ * releases it at system-call exit (nmx_thread_enter/leave have no callers - releasing the task_struct per call would
+ * let the mm's user count reach zero between calls, which xe's userptr revalidation treats as a dead process). xnu
+ * reuses a dead thread's thread_t for new threads, and a relaunched WindowServer's thread found the old one's record:
+ * its mm named the killed WindowServer's task, and wiring user pages through that task's destroyed map panicked in
+ * vm_map_copy_extract. A record whose xnu thread id differs belongs to a dead thread and is unlinked; it stays
+ * allocated, as such records always did, since its task_struct may still be referenced.
+ */
+static int nmx_thread_unlink_stale(thread_t xt, uint64_t xtid)
+{
+    int n = 0;
+    unsigned b = bucket_of(xt, NMX_THREAD_BUCKETS);
+    for (struct nmx_thread_rec **pp = &nmx_threads[b]; *pp; ) {
+        if ((*pp)->td.td_xnu == xt && (*pp)->xtid != xtid) {
+            *pp = (*pp)->next;
+            nmx_thread_count--;
+            n++;
+        } else
+            pp = &(*pp)->next;
+    }
+    return n;
 }
 
 /* the record for the calling thread, created on first use; 'transient' marks one made by a system-call entry */
 static struct thread *nmx_thread_get(int transient, int *created)
 {
     thread_t xt = current_thread();
+    const uint64_t xtid = thread_tid(xt);
     *created = 0;
     lck_spin_lock(nmx_thread_lock);
-    struct nmx_thread_rec *r = nmx_thread_find(xt);
+    struct nmx_thread_rec *r = nmx_thread_find(xt, xtid);
     lck_spin_unlock(nmx_thread_lock);
     if (r)
         return &r->td;
@@ -161,15 +211,18 @@ static struct thread *nmx_thread_get(int transient, int *created)
     if (nr == NULL)
         panic("NullMoth xkpi: no memory for a thread record");
     nr->td.td_xnu = xt;
+    nr->xtid = xtid;
     nr->td.td_proc = nmx_curproc();
     nr->td.td_tid = (int)(thread_tid(xt) & 0x7fffffff);
     nr->td.td_priority = PZERO;
     nr->td.td_base_pri = PZERO;
     nr->transient = transient;
 
+    int stale = 0;
     lck_spin_lock(nmx_thread_lock);
-    r = nmx_thread_find(xt);
+    r = nmx_thread_find(xt, xtid);
     if (r == NULL) {
+        stale = nmx_thread_unlink_stale(xt, xtid);
         unsigned b = bucket_of(xt, NMX_THREAD_BUCKETS);
         nr->next = nmx_threads[b];
         nmx_threads[b] = nr;
@@ -181,6 +234,12 @@ static struct thread *nmx_thread_get(int transient, int *created)
     lck_spin_unlock(nmx_thread_lock);
     if (nr)
         IOFree(nr, sizeof(*nr));
+    if (stale) {
+        static int said;
+        if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8)
+            printf("NullMoth xkpi: thread %llu of pid %d reuses an exited thread's record slot - a fresh record\n",
+                   (unsigned long long)xtid, nmx_proc_pid(r->td.td_proc));
+    }
     return &r->td;
 }
 
@@ -196,11 +255,12 @@ struct thread *nmx_curthread(void)
 static void nmx_thread_drop_current(void)
 {
     thread_t xt = current_thread();
+    const uint64_t xtid = thread_tid(xt);
     unsigned b = bucket_of(xt, NMX_THREAD_BUCKETS);
     struct nmx_thread_rec *found = NULL;
     lck_spin_lock(nmx_thread_lock);
     for (struct nmx_thread_rec **pp = &nmx_threads[b]; *pp; pp = &(*pp)->next) {
-        if ((*pp)->td.td_xnu == xt) {
+        if ((*pp)->td.td_xnu == xt && (*pp)->xtid == xtid) {
             found = *pp;
             *pp = found->next;
             nmx_thread_count--;
@@ -217,6 +277,7 @@ static void nmx_thread_drop_current(void)
  * frees it again (after LinuxKPI's per-thread state is released through the hook), unless the thread is one of ours.
  */
 void (*nmx_thread_release_hook)(struct thread *td);
+void (*nmx_rcu_thread_exit_hook)(struct thread *td);
 int nmx_thread_enter(void)
 {
     int created;
@@ -230,6 +291,8 @@ void nmx_thread_leave(int created)
         return;
     int c2;
     struct thread *td = nmx_thread_get(1, &c2);
+    if (nmx_rcu_thread_exit_hook && td->td_lkpi_task)
+        nmx_rcu_thread_exit_hook(td);
     if (nmx_thread_release_hook && td->td_lkpi_task)
         nmx_thread_release_hook(td);
     nmx_thread_drop_current();
@@ -258,26 +321,125 @@ struct thread *tdfind(lwpid_t tid, pid_t pid)
  * this CPU, which also rules out preemption and migration. Nesting is counted per CPU; the interrupt state from the
  * outermost entry is restored at the outermost exit. LinuxKPI's critical sections are short and never sleep.
  */
-static struct { int nest; boolean_t saved; } nmx_crit[MAXCPU];
+/*
+ * The nesting is kept per thread, not per CPU. LinuxKPI code can block inside a critical section (its spinlock_t is
+ * an adaptive xnu mutex, and preempt_disable() is critical_enter()), and a thread that blocks resumes wherever xnu
+ * runs it next - with per-CPU counts, exits landed on CPUs that never entered (counts of -1, 1, 2 were seen at system
+ * call exit) and threads went back to user space with interrupts off (panic in workq_exit at process exit). Each
+ * thread now restores the interrupt state of its own outermost entry, on whatever CPU it is by then. The table is
+ * fixed-size and needs no allocation, so it works with interrupts off and in interrupt context (an interrupt handler
+ * runs on behalf of the interrupted thread, which cannot be inside a section: interrupts were on).
+ */
+#define NMX_CRIT_SLOTS 1024
+static struct { thread_t th; int nest; boolean_t saved; } nmx_crit[NMX_CRIT_SLOTS];
+static volatile int nmx_crit_lk;
+
+static inline void crit_lock(void)
+{
+    while (__atomic_test_and_set(&nmx_crit_lk, __ATOMIC_ACQUIRE))
+        __asm__ __volatile__("pause");
+}
+
+static inline void crit_unlock(void)
+{
+    __atomic_clear(&nmx_crit_lk, __ATOMIC_RELEASE);
+}
+
+static int crit_find(thread_t th)
+{
+    unsigned h = (unsigned)(((uintptr_t)th >> 4) % NMX_CRIT_SLOTS);
+    for (unsigned i = 0; i < NMX_CRIT_SLOTS; i++) {
+        unsigned k = (h + i) % NMX_CRIT_SLOTS;
+        if (nmx_crit[k].th == th)
+            return (int)k;
+        if (nmx_crit[k].th == NULL)
+            return -1;
+    }
+    return -1;
+}
 
 void nmx_critical_enter(void)
 {
     boolean_t was = ml_set_interrupts_enabled(FALSE);
-    int c = cpu_number();
-    if (nmx_crit[c].nest++ == 0)
-        nmx_crit[c].saved = was;
+    thread_t me = current_thread();
+    crit_lock();
+    int k = crit_find(me);
+    if (k < 0) {
+        unsigned h = (unsigned)(((uintptr_t)me >> 4) % NMX_CRIT_SLOTS);
+        for (unsigned i = 0; i < NMX_CRIT_SLOTS; i++) {
+            unsigned j = (h + i) % NMX_CRIT_SLOTS;
+            if (nmx_crit[j].th == NULL) { k = (int)j; break; }
+        }
+        if (k < 0)
+            panic("NullMoth xkpi: more than %d threads in critical sections", NMX_CRIT_SLOTS);
+        nmx_crit[k].th = me;
+        nmx_crit[k].nest = 0;
+        nmx_crit[k].saved = was;
+    }
+    nmx_crit[k].nest++;
+    crit_unlock();
+}
+
+/* a slot is freed by moving later members of its probe run back, so lookups stay correct (linear probing) */
+static void crit_remove(unsigned k)
+{
+    nmx_crit[k].th = NULL;
+    for (unsigned j = (k + 1) % NMX_CRIT_SLOTS; nmx_crit[j].th != NULL; j = (j + 1) % NMX_CRIT_SLOTS) {
+        unsigned h = (unsigned)(((uintptr_t)nmx_crit[j].th >> 4) % NMX_CRIT_SLOTS);
+        /* move j to the hole at k when its home h is not in (k, j] (cyclically) */
+        if ((j > k && (h <= k || h > j)) || (j < k && (h <= k && h > j))) {
+            nmx_crit[k] = nmx_crit[j];
+            nmx_crit[j].th = NULL;
+            k = j;
+        }
+    }
 }
 
 void nmx_critical_exit(void)
 {
-    int c = cpu_number();
-    if (--nmx_crit[c].nest == 0)
-        ml_set_interrupts_enabled(nmx_crit[c].saved);
+    (void)ml_set_interrupts_enabled(FALSE);
+    thread_t me = current_thread();
+    crit_lock();
+    int k = crit_find(me);
+    if (k < 0) {
+        /* an exit with no entry by this thread: leave the interrupt state as the caller had it before (off) */
+        crit_unlock();
+        return;
+    }
+    if (--nmx_crit[k].nest > 0) {
+        crit_unlock();
+        return;
+    }
+    boolean_t saved = nmx_crit[k].saved;
+    crit_remove((unsigned)k);
+    crit_unlock();
+    ml_set_interrupts_enabled(saved);
 }
 
 int nmx_in_critical(void)
 {
-    return (ml_at_interrupt_context() || nmx_crit[cpu_number()].nest > 0) ? 1 : 0;
+    if (ml_at_interrupt_context())
+        return 1;
+    boolean_t was = ml_set_interrupts_enabled(FALSE);
+    crit_lock();
+    int in = crit_find(current_thread()) >= 0;
+    crit_unlock();
+    ml_set_interrupts_enabled(was);
+    return in;
+}
+
+/* TEMP diag for the IRQ-leak check in the device-node glue */
+void nmx_crit_debug(int *nest, int *saved, void **who, void **self)
+{
+    boolean_t was = ml_set_interrupts_enabled(FALSE);
+    crit_lock();
+    int k = crit_find(current_thread());
+    *nest = k < 0 ? 0 : nmx_crit[k].nest;
+    *saved = k < 0 ? -1 : nmx_crit[k].saved;
+    crit_unlock();
+    ml_set_interrupts_enabled(was);
+    *who = NULL;
+    *self = (void *)nmx_critical_enter;
 }
 
 int nmx_curcpu(void)

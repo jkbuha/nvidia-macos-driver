@@ -14,6 +14,8 @@
 #include "nmx_xnu.h"
 #include "nmx_port.h"
 
+void nmx_trace(const char *what, long val);	/* nmx_trace.c: off unless nmxtrace is set */
+
 int nmx_kernel_init(void);
 void nmx_kernel_fini(void);
 int nmx_malloc_init(void);
@@ -89,12 +91,17 @@ void *nmx_port_attach_pci(void *iopci)
 
 static void *attach_on(void *iopci, const char *busclass, int display)
 {
+    nmx_trace("port: device record", 0);
     device_t dev = nmx_device_for_pci(iopci);
     if (dev == NULL)
         return NULL;
-    if (display)
+    if (display) {
+        nmx_trace("port: before attach (display)", 0);
         nmx_fb_before_attach();
+    }
+    nmx_trace("port: adding the device to the bus (drivers probe now)", 0);
     int err = nmx_bus_add_device(dev, busclass);
+    nmx_trace("port: bus add returned (err)", err);
     device_t *kids = NULL;
     int n = 0, attached = 0;
     if (err == 0 && device_get_children(dev, &kids, &n) == 0) {

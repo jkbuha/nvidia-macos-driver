@@ -18,9 +18,98 @@
 #include "xe_observation.h"
 #include "xe_pci.h"
 #include "xe_sched_job.h"
+#include "xe_device.h"
+#include "xe_bo.h"
+#include <drm/ttm/ttm_device.h>
+#include <drm/ttm/ttm_resource.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_modeset_lock.h>
+#include "intel_backlight.h"
+#include "intel_display_types.h"
+#include "xe_guc_pc.h"
+#include "xe_pm.h"
+#include "xe_gt_types.h"
 
-/* Panther Lake (Linux 6.14 pciids.h INTEL_PTL_IDS): forced so xe takes it; i915 does not know it */
-#define NMX_XE_FORCE_PROBE "b080,b081,b082,b090,b091,b092,b0a0,b0a1,b0a2,b0b0"
+/*
+ * MeowXE3: the system-memory heap xe gives userspace (TTM's TT manager: what ANV reports as its heap and measures its
+ * budget against) - bytes in use and its size. 0 for a device another driver owns.
+ */
+extern uint64_t (*nmx_xe_tt_usage_hook)(struct drm_device *dev, uint64_t *size);   /* override/src/nmx_fb_bridge.c */
+extern int (*nmx_xe_backlight_hook)(struct drm_device *dev, int set, int *cur);     /* override/src/nmx_fb_bridge.c */
+extern int (*nmx_xe_gpufreq_hook)(struct drm_device *dev, uint32_t freq[7]);        /* override/src/nmx_fb_bridge.c */
+
+/* MeowXE3: the render GT's clock as the GuC reports it (MHz), for the 5-second report (as xe's sysfs freq0/ files). */
+static int nmx_xe_gpufreq(struct drm_device *dev, uint32_t freq[7])
+{
+    if (dev == NULL || dev->driver == NULL || dev->driver->name == NULL || strcmp(dev->driver->name, "xe") != 0)
+        return ENODEV;
+    struct xe_device *xe = to_xe_device(dev);
+    struct xe_gt *gt = xe_root_mmio_gt(xe);
+    if (gt == NULL)
+        return ENODEV;
+    struct xe_guc_pc *pc = &gt->uc.guc.pc;
+    memset(freq, 0, sizeof(uint32_t) * 7);
+    xe_pm_runtime_get(xe);
+    freq[0] = xe_guc_pc_get_act_freq(pc);
+    xe_guc_pc_get_cur_freq(pc, &freq[1]);
+    /* min/max are not read: each is a GuC request (pc_action_query_task_state) answered while the GuC schedules
+     * work; polled every 5 s they coincided with render-engine hangs (Minecraft 1.12.2, MeowXE3 1.0.9) */
+    freq[4] = xe_guc_pc_get_rp0_freq(pc);
+    freq[5] = xe_guc_pc_get_rpe_freq(pc);
+    freq[6] = xe_guc_pc_get_rpn_freq(pc);
+    xe_pm_runtime_put(xe);
+    return 0;
+}
+
+/*
+ * MeowXE3: the eDP panel's backlight for macOS's brightness keys and slider (NMXIntelGPUFB's backlight handler). The
+ * level goes through intel_backlight_set_acpi, the display driver's entry for firmware (ACPI) brightness requests: a
+ * 0..100 level scaled into the panel's PWM range, above its minimum, applied while the backlight is on.
+ */
+static int nmx_xe_backlight(struct drm_device *dev, int set, int *cur)
+{
+    struct drm_connector_list_iter it;
+    struct drm_connector *c;
+    int err = ENODEV;
+    if (dev == NULL || dev->driver == NULL || dev->driver->name == NULL || strcmp(dev->driver->name, "xe") != 0)
+        return ENODEV;
+    drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
+    drm_connector_list_iter_begin(dev, &it);
+    drm_for_each_connector_iter(c, &it) {
+        if (c->connector_type != DRM_MODE_CONNECTOR_eDP)
+            continue;
+        struct intel_panel *p = &to_intel_connector(c)->panel;
+        if (!p->backlight.present || p->backlight.max == 0)
+            continue;
+        if (set >= 0 && c->state != NULL)
+            intel_backlight_set_acpi(c->state, (u32)(set > 100 ? 100 : set), 100);
+        if (cur != NULL) {
+            u32 lo = p->backlight.min, hi = p->backlight.max, lv = p->backlight.level;
+            *cur = hi > lo && lv >= lo ? (int)((u64)(lv - lo) * 100 / (hi - lo)) : 100;
+        }
+        err = 0;
+        break;
+    }
+    drm_connector_list_iter_end(&it);
+    drm_modeset_unlock(&dev->mode_config.connection_mutex);
+    return err;
+}
+static uint64_t nmx_xe_tt_usage(struct drm_device *dev, uint64_t *size)
+{
+    *size = 0;
+    if (dev == NULL || dev->driver == NULL || dev->driver->name == NULL || strcmp(dev->driver->name, "xe") != 0)
+        return 0;
+    struct ttm_resource_manager *man = ttm_manager_type(&to_xe_device(dev)->ttm, XE_PL_TT);
+    if (man == NULL)
+        return 0;
+    *size = (uint64_t)man->size << PAGE_SHIFT;
+    return ttm_resource_manager_usage(man);
+}
+
+/* Panther Lake (Linux 6.14 pciids.h INTEL_PTL_IDS, plus b083-b087 and b08f from current Linux): forced so xe takes it;
+ * i915 does not know it */
+/* Wildcat Lake (later Linux pciids.h INTEL_WCL_IDS, which current Linux maps to ptl_desc): fd80, fd81 */
+#define NMX_XE_FORCE_PROBE "b080,b081,b082,b083,b084,b085,b086,b087,b08f,b090,b091,b092,b0a0,b0a1,b0a2,b0b0,fd80,fd81"
 
 struct xe_modparam xe_modparam = {
 	.force_execlist = false,
@@ -71,6 +160,9 @@ static void nmx_xe_exit(void)
 
 static int nmx_xe_init(void)
 {
+    nmx_xe_tt_usage_hook = nmx_xe_tt_usage;
+    nmx_xe_backlight_hook = nmx_xe_backlight;
+    nmx_xe_gpufreq_hook = nmx_xe_gpufreq;
 	for (nmx_xe_done = 0; nmx_xe_done < (int)ARRAY_SIZE(nmx_xe_steps); nmx_xe_done++) {
 		int err = nmx_xe_steps[nmx_xe_done].init();
 		if (err) {

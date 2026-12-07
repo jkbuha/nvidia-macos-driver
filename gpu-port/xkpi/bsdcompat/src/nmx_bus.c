@@ -823,7 +823,7 @@ int bus_release_resource(device_t dev, int type, int rid, struct resource *r)
     if (rle != NULL && rle->res == r)
         rle->res = NULL;
     if (r->map_handle)
-        nmx_xnu_unmap(r->map_handle);
+        nmx_xnu_pci_unmap_bar(r->map_handle);
     free(r, M_NMXBUS);
     return 0;
 }
@@ -837,14 +837,22 @@ bus_space_handle_t rman_get_bushandle(struct resource *r) { return (bus_space_ha
 int rman_get_rid(struct resource *r) { return r->rid; }
 u_int rman_get_flags(struct resource *r) { return RF_ACTIVE; }
 
+int nmx_preempt_enter(void);   /* lnl-0038, nmx_task.c */
+void nmx_preempt_exit(int before, uint32_t site, uintptr_t what, uintptr_t work);
+
 static void intr_trampoline(void *p)
 {
     struct nmx_intr *in = p;
     int rv = FILTER_SCHEDULE_THREAD;
-    if (in->filter)
+    int pl = nmx_preempt_enter();
+    if (in->filter) {
         rv = in->filter(in->arg);
-    if (in->handler && (rv & FILTER_SCHEDULE_THREAD))
+        nmx_preempt_exit(pl, 5, (uintptr_t)in->filter, 0);
+    }
+    if (in->handler && (rv & FILTER_SCHEDULE_THREAD)) {
         in->handler(in->arg);
+        nmx_preempt_exit(pl, 6, (uintptr_t)in->handler, 0);
+    }
 }
 
 int bus_setup_intr(device_t dev, struct resource *r, int flags, driver_filter_t *filter, driver_intr_t *handler,
@@ -910,7 +918,16 @@ uint8_t pci_get_function(device_t dev) { return P(dev)->dinfo.cfg.func; }
 uint8_t pci_get_irq(device_t dev) { return P(dev)->dinfo.cfg.intline; }
 uint32_t pci_get_devid(device_t dev) { return ((uint32_t)P(dev)->dinfo.cfg.device << 16) | P(dev)->dinfo.cfg.vendor; }
 struct pci_devinfo *nmx_pci_devinfo(device_t dev) { return &P(dev)->dinfo; }
-bool is_pci_device(device_t dev) { return dev && dev->is_pci; }
+/*
+ * A PCI function's record, or a driver instance attached to one (a DRM child, which shares the function's PCI ivars):
+ * LinuxKPI's pdev->dev.bsddev is the driver instance, so dev_is_pci(drm->dev) asks about the child. Answering only
+ * for the function made every DRM "is this PCI" check fail - DRM_IOCTL_GET_PCIINFO said ENODEV, so libdrm and Mesa
+ * found no GPU.
+ */
+bool is_pci_device(device_t dev)
+{
+    return dev && (dev->is_pci || (dev->parent != NULL && dev->parent->is_pci && dev->ivars == dev->parent->ivars));
+}
 
 int pci_enable_busmaster(device_t dev)
 {

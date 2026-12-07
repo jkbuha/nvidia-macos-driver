@@ -20,6 +20,7 @@
 #include <sys/mutex.h>
 #include <sys/conf.h>
 #include <sys/file.h>
+#include <sys/vnode.h>
 #include <sys/uio.h>
 #include <sys/proc.h>
 #include <sys/stdarg.h>
@@ -188,6 +189,7 @@ struct nmx_open {
     d_priv_dtor_t *priv_dtor;
     struct mtx maps_mtx;
     TAILQ_HEAD(, nmx_umap) maps;        /* user mappings made through this open */
+    struct vnode vn;                    /* the open's inode: LinuxKPI passes file->f_vnode to the driver's open */
 };
 
 #define OPEN_BUCKETS 64
@@ -273,12 +275,26 @@ int nmx_cdev_open(void *cookie, int open_id, int fflags)
     o->cdev = c;
     mtx_init(&o->maps_mtx, "nmx umaps", NULL, MTX_DEF);
     TAILQ_INIT(&o->maps);
+    /*
+     * LinuxKPI's linux_dev_fdopen() hands file->f_vnode to the driver's open as the inode, and iminor() reads the
+     * DRM minor from its v_rdev. Without one, drm_open() looked up minor -1 and every open of /dev/dri/* failed with
+     * ENODEV (so Mesa found no GPU). The vnode lives with the open record.
+     */
+    o->vn.v_rdev = c;
+    o->vn.v_type = VCHR;
+    o->vn.v_usecount = 1;
+    fp->f_vnode = &o->vn;
 
     struct nmx_open *prev = enter(o);
     struct nmx_bsd_cdevsw *sw = c->si_devsw;
     int err = 0;
-    if (sw->d_fdopen != NULL)
+    if (sw->d_fdopen != NULL) {
         err = sw->d_fdopen(c, fflags, curthread, fp);
+        /* FreeBSD's d_fdopen convention: ENXIO after finit() means "the file was replaced", i.e. success
+           (linux_dev_fdopen always ends that way); nmx_cdev_close already expects the replaced f_ops */
+        if (err == ENXIO && fp->f_ops != NULL)
+            err = 0;
+    }
     else if (sw->d_open != NULL)
         err = sw->d_open(c, fflags, 0x2000 /* S_IFCHR */, curthread);
     if (err) {
@@ -345,6 +361,27 @@ static int nmx_mmap(struct nmx_open *o, struct nmx_drm_mmap *req);
 int nmx_drm_node_ioctl(struct linux_file *filp, unsigned long cmd, void *data);   /* nmx_drm_os.c: -1 = not one of its ioctls */
 static int nmx_munmap(struct nmx_open *o, struct nmx_drm_munmap *req);
 
+/*
+ * A wait that runs out of time returns -ETIME on Linux, and userland tells it from an error by that errno (Mesa:
+ * "errno == ETIME" is VK_TIMEOUT, anything else a lost device). LinuxKPI defines ETIME as ETIMEDOUT (60), but macOS
+ * has its own ETIME (101), which is what userland built for macOS compares with. Only the wait ioctls are translated:
+ * elsewhere -ETIMEDOUT is a real failure (a GuC or hardware timeout) and must stay one.
+ */
+#define NMX_DARWIN_ETIME 101
+static bool nmx_is_wait_ioctl(unsigned long cmd)
+{
+    if (((cmd >> 8) & 0xff) != 'd')
+        return false;
+    switch (cmd & 0xff) {
+    case 0xC3:          /* DRM_IOCTL_SYNCOBJ_WAIT */
+    case 0xCA:          /* DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT */
+    case 0x40 + 0x0a:   /* DRM_IOCTL_XE_WAIT_USER_FENCE */
+    case 0x40 + 0x2c:   /* DRM_IOCTL_I915_GEM_WAIT */
+        return true;
+    }
+    return false;
+}
+
 int nmx_cdev_ioctl(int open_id, unsigned long cmd, void *data, int fflag)
 {
     struct nmx_open *o = open_find(open_id);
@@ -356,10 +393,15 @@ int nmx_cdev_ioctl(int open_id, unsigned long cmd, void *data, int fflag)
         err = nmx_mmap(o, data);
     } else if (cmd == NMX_DRM_IOCTL_MUNMAP) {
         err = nmx_munmap(o, data);
+    } else if (cmd == NMX_DRM_IOCTL_DEBUG_DUMP) {
+        nmx_xnu_run_dump();
+        err = 0;
     } else if (o->fp->f_ops != NULL && (err = nmx_drm_node_ioctl(o->fp->f_data, cmd, data)) != -1) {
         /* answered by the port (DRM_IOCTL_GET_PCIINFO) */
     } else if (o->fp->f_ops != NULL) {
         err = o->fp->f_ops->fo_ioctl(o->fp, cmd, data, NULL, curthread);
+        if (err == ETIMEDOUT && nmx_is_wait_ioctl(cmd))
+            err = NMX_DARWIN_ETIME;
     } else {
         struct nmx_bsd_cdevsw *sw = o->cdev->si_devsw;
         err = sw->d_ioctl ? sw->d_ioctl(o->cdev, cmd, data, fflag, curthread) : ENOTTY;
@@ -508,8 +550,8 @@ static int nmx_mmap(struct nmx_open *o, struct nmx_drm_mmap *req)
 {
     uint64_t fixed = (req->flags & NMX_DRM_MMAP_FIXED) ? req->addr : 0;
     req->addr = 0;
-    if ((req->flags & ~NMX_DRM_MMAP_FIXED) != 0 || (req->offset & PAGE_MASK) != 0 || req->size == 0 ||
-        req->size > (1ULL << 40) || (fixed & PAGE_MASK) != 0 || ((req->flags & NMX_DRM_MMAP_FIXED) && fixed == 0))
+    if ((req->flags & ~NMX_DRM_MMAP_FIXED) != 0 || (req->offset & (PAGE_SIZE - 1)) != 0 || req->size == 0 ||
+        req->size > (1ULL << 40) || (fixed & (PAGE_SIZE - 1)) != 0 || ((req->flags & NMX_DRM_MMAP_FIXED) && fixed == 0))
         return EINVAL;
     struct linux_file *filp = o->fp->f_data;
     if (o->fp->f_ops == NULL || filp == NULL || filp->f_op == NULL || filp->f_op->mmap == NULL)
@@ -530,6 +572,7 @@ static int nmx_mmap(struct nmx_open *o, struct nmx_drm_mmap *req)
     linux_set_current(curthread);
     struct mm_struct *mm = current->mm;
     if (mm == NULL || !mmget_not_zero(mm)) {
+        printf("NMX mmap: no mm (mm %p)\n", mm);
         mtx_destroy(&u->obj.lock);
         free(u->pages, M_NMXCDEV);
         free(u, M_NMXCDEV);
@@ -549,6 +592,10 @@ static int nmx_mmap(struct nmx_open *o, struct nmx_drm_mmap *req)
     curthread->td_fpop = o->fp;
     down_write(&mm->mmap_sem);
     int err = -filp->f_op->mmap(filp, vma);
+    if (err)
+        printf("NMX mmap: f_op->mmap off 0x%llx size %llu -> %d, vm_ops %p fault %p pfn_count %d npages %zu flags 0x%lx\n",
+               (unsigned long long)req->offset, (unsigned long long)size, err, vma->vm_ops,
+               vma->vm_ops ? (void *)vma->vm_ops->fault : NULL, vma->vm_pfn_count, u->npages, (unsigned long)vma->vm_flags);
     if (err == 0) {
         u->vm_opened = vma->vm_ops != NULL;
         if (vma->vm_ops != NULL && vma->vm_ops->fault != NULL) {
@@ -567,10 +614,14 @@ static int nmx_mmap(struct nmx_open *o, struct nmx_drm_mmap *req)
     }
     up_write(&mm->mmap_sem);
     curthread->td_fpop = oldfp;
+    if (err)
+        printf("NMX mmap: populate/pin -> %d (pinned %d)\n", err, u->pinned);
 
     if (err == 0) {
         int writable = (vma->vm_flags & VM_WRITE) != 0;
         err = nmx_xnu_map_user(u->pages, u->npages, u->cache, writable, fixed, &u->uaddr, &u->xmap);
+        if (err)
+            printf("NMX mmap: map_user -> %d\n", err);
     }
     if (err) {
         umap_free(u);

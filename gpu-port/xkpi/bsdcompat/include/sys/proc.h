@@ -45,6 +45,9 @@ struct thread {
     char td_name[32];
     void *td_wchan;
     const char *td_wmesg;
+    /* LinuxKPI RCU, per type (linux_rcu fork; appended last, so code built before keeps its offsets) */
+    int td_rcu_cpu[2];              /* 1 + the CPU whose epoch record holds the outermost read section, 0 none */
+    void *td_rcu_ra[2];             /* where that section was entered */
 };
 #define TDF_KTH_SUSP 0x00000100
 #define TDP_KTHREAD 0x00200000
@@ -88,6 +91,8 @@ bool nmx_proc_exiting(struct proc *p);
 struct task_struct *nmx_proc_any_task(struct proc *p, bool get);
 void nmx_threads_release_all(void (*release)(struct thread *));
 extern void (*nmx_thread_release_hook)(struct thread *td);
+/* ends a read section the thread still holds, before the release hook frees its task_struct (linux_rcu fork) */
+extern void (*nmx_rcu_thread_exit_hook)(struct thread *td);
 extern struct proc *nmx_kernproc;
 struct proc *nmx_curproc(void);
 #define curproc nmx_curproc()
