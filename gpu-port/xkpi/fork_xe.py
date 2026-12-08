@@ -409,6 +409,23 @@ edit("xe_guc_pc.c", [("\tif (xe->info.platform == XE_PVC) {\n\t\txe_guc_pc_gucrc
     "\t\t\txe_gt_info(gt, \"LNL bring-up: GuC RC off, C6 off (nmxlnlawake keeps this GT awake)\\n\");\n"
     "\t\tret = 0;\n\t\tgoto out;\n\t}\n", 1)])
 print("LNL keep-awake applied")
+# lnl-0089 (jkbuha): boot-arg nmxgtmin=<MHz> raises the render GT's SLPC minimum (clamped RPn..RP0). On the 9350
+# SLPC held the render GT at RPe (800 MHz) through UI animations and never boosted. Stored as user_requested_min so
+# every SLPC start (boot, resume, GT reset) applies it again; media GT untouched.
+edit("xe_guc_pc.c", [("\tlockdep_assert_held(&pc->freq_lock);\n\n\tif (pc->user_requested_min != 0) {\n",
+    "\tlockdep_assert_held(&pc->freq_lock);\n\n"
+    "\tif (pc->user_requested_min == 0 && !xe_gt_is_media_type(pc_to_gt(pc))) {\n"
+    "\t\textern int PE_parse_boot_argn(const char *, void *, int);\n"
+    "\t\tunsigned int m_ = 0;\n"
+    "\t\tif (PE_parse_boot_argn(\"nmxgtmin\", &m_, sizeof(m_)) && m_ != 0) {\n"
+    "\t\t\tif (m_ < pc->rpn_freq)\n\t\t\t\tm_ = pc->rpn_freq;\n"
+    "\t\t\tif (m_ > pc->rp0_freq)\n\t\t\t\tm_ = pc->rp0_freq;\n"
+    "\t\t\tpc->user_requested_min = m_;\n"
+    "\t\t\txe_gt_info(pc_to_gt(pc), \"lnl-0089: nmxgtmin -> SLPC min %u MHz (RPn %u, RPe %u, RP0 %u)\\n\",\n"
+    "\t\t\t\t   m_, pc->rpn_freq, pc->rpe_freq, pc->rp0_freq);\n"
+    "\t\t}\n\t}\n\n"
+    "\tif (pc->user_requested_min != 0) {\n", 1)])
+print("SLPC min boot-arg nmxgtmin (lnl-0089) applied")
 # lnl-0015 (jkbuha): interrupt source counters. The 9350 froze at 15 min with the GPU interrupt rate climbing
 # 80 -> 750/s; count what dg1_irq_handler sees so the heartbeat file can show which source climbs.
 edit("xe_irq.c", [("static irqreturn_t dg1_irq_handler(int irq, void *arg)\n{\n",
