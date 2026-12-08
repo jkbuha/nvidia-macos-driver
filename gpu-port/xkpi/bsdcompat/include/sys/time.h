@@ -45,6 +45,7 @@ void nmx_microtime(struct timeval *tv);
 #define getmicrotime(tv) nmx_microtime(tv)
 extern volatile time_t time_second;
 time_t nmx_time_uptime(void);
+int64_t nmx_user_monotonic_ns(void); /* userspace CLOCK_MONOTONIC base (lnl-0090) */
 #define time_uptime nmx_time_uptime()
 int ppsratecheck(struct timeval *lasttime, int *curpps, int maxpps);
 int ratecheck(struct timeval *lasttime, const struct timeval *mininterval);

@@ -17,6 +17,43 @@ static uint64_t uptime_ns(void)
     return ns;
 }
 
+/*
+ * lnl-0090: userspace CLOCK_MONOTONIC on macOS is gettimeofday() - kern.boottime (libc), not
+ * mach_absolute_time: the two drift apart as the calendar clock is slewed (1.36 s after 1 h on the
+ * XPS 13 9350). Absolute deadlines that userspace passes to DRM (syncobj/xe waits, built by Mesa from
+ * CLOCK_MONOTONIC) must be compared in that base, or every short wait times out at once and the caller
+ * spins (Metal plugin: 250 ms vkWaitForFences loop -> ~4k timed-out syncobj waits/s per process).
+ */
+extern int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+/*
+ * lnl-0092: no cached boottime. A clock step (timed sync after boot; the RTC on this machine has been years off)
+ * moves the calendar and kern.boottime together; a stale cached boottime made "now" jump by the step size for up to
+ * a second, so a 250 ms WAIT_FOR_SUBMIT could become a wait of minutes-years and freeze WindowServer (lnl-0091).
+ * Read boottime around the calendar read and retry if it changed in between.
+ */
+static int64_t nmx_boottime_ns(void)
+{
+    struct { int64_t sec; int32_t usec; int32_t pad; } bt = { 0, 0, 0 };
+    size_t len = sizeof(bt);
+    if (sysctlbyname("kern.boottime", &bt, &len, NULL, 0) != 0 || bt.sec <= 0)
+        return 0;
+    return bt.sec * 1000000000LL + (int64_t)bt.usec * 1000LL;
+}
+int64_t nmx_user_monotonic_ns(void)
+{
+    for (int tries = 0; tries < 4; tries++) {
+        int64_t b0 = nmx_boottime_ns();
+        if (b0 == 0)
+            break;
+        clock_sec_t cs;
+        clock_nsec_t cn;
+        clock_get_calendar_nanotime(&cs, &cn);
+        if (nmx_boottime_ns() == b0)
+            return (int64_t)cs * 1000000000LL + (int64_t)cn - b0;
+    }
+    return (int64_t)uptime_ns(); /* no stable boottime: the previous behaviour (uptime) */
+}
+
 sbintime_t sbinuptime(void)
 {
     uint64_t ns = uptime_ns();

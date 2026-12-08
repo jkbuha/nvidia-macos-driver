@@ -149,6 +149,29 @@ int xe_hmm_userptr_populate_range(struct xe_userptr_vma *uvma, bool is_mm_mmap_l
 		 * p: a = physical runs, b = lowest PA, c = highest PA; q: a = pages outside RAM, b = port-owned pages
 		 * (alias), c = pages already pinned elsewhere */
 		nmx_ev('P', (u32)proc_selfpid(), start, c);
+		/*
+		 * lnl-0091: pins of the x86_64 shared region (dyld shared cache, [0x7ff800000000, user top)) are file-backed
+		 * system code; a GPU write into them, or a stale GPU mapping after unpin, would explain the recurring decmpfs
+		 * "Verification failed" in the OS cryptex. Also note write pins that fell back to read-only wiring (the GPU PTE
+		 * stays writable). First 64 of each are printed; totals in "lnl-0091 pinwatch" every 1024 pins.
+		 */
+		{
+			static u64 nmx_pin_all, nmx_pin_shr, nmx_pin_rofb;
+			const u64 end = start + ((u64)npages << PAGE_SHIFT);
+			const bool shr = end > 0x7ff800000000ULL && start < 0x7ffffffff000ULL;
+			const bool rofb = write && gi.ro;
+			u64 all = __atomic_add_fetch(&nmx_pin_all, 1, __ATOMIC_RELAXED);
+			if (shr && __atomic_add_fetch(&nmx_pin_shr, 1, __ATOMIC_RELAXED) <= 64)
+				printf("lnl-0091 pinwatch: SHARED-REGION pin pid %d 0x%llx + %lu pages write %d ro %u pinned %ld\n",
+				       proc_selfpid(), (unsigned long long)start, npages, (int)write, gi.ro, pinned);
+			if (rofb && __atomic_add_fetch(&nmx_pin_rofb, 1, __ATOMIC_RELAXED) <= 64)
+				printf("lnl-0091 pinwatch: write pin wired READ-ONLY pid %d 0x%llx + %lu pages (GPU PTE writable)\n",
+				       proc_selfpid(), (unsigned long long)start, npages);
+			if ((all & 1023) == 0)
+				printf("lnl-0091 pinwatch: %llu pins, %llu in the shared region, %llu write-pins wired read-only\n",
+				       (unsigned long long)all, (unsigned long long)__atomic_load_n(&nmx_pin_shr, __ATOMIC_RELAXED),
+				       (unsigned long long)__atomic_load_n(&nmx_pin_rofb, __ATOMIC_RELAXED));
+		}
 		if (pinned >= 0) {
 			nmx_ev('p', gi.runs, gi.pa_min, gi.pa_max);
 			nmx_ev('q', gi.nonram, gi.alias, gi.shared);

@@ -9,6 +9,7 @@ device nodes in `/dev/dri`, as on Linux and the BSDs. `kexts/NMDRM` provides tho
 |---|---|---|
 | Mesa | bffd919 (26.3.0-devel) | `patches/mesa-macos.patch` |
 | libdrm | b97cbde | `patches/libdrm-macos.patch` |
+| drm-kmod | c16de0f | `patches/drm-kmod-macos.patch` |
 
 The patches cover:
 
