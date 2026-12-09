@@ -1992,3 +1992,27 @@ edit("display/xe_display.c", [
      "\t\txe_ggtt_map_bo(ggtt, bo);\n", 1),
 ])
 print("framebuffer GGTT reuse suspend drop / resume invalidate (lnl-0077) applied")
+# lnl-0097 (jkbuha): WHO OWNS THE GPU MEMORY. 2026-12-09 18:35 the 9350's wired memory rose 1.7 GB in 6 s with a burst
+# of 20-61 MB binds, and killing the busiest GPU client (mediaanalysisd) gave back only 75 MB: the events had no pid.
+# Each user BO now records the pid that created it (xe_gem_create_ioctl runs on the caller's thread, also through the
+# IOKit DRM client), in padding after xe_bo.flags (no layout change). 'C' event = create (a handle, b size, c pid);
+# 'F' c = the creator's pid (0 = kernel BO); override/xe/nmx_xe_debug.c keeps live bytes per pid for the heartbeat
+# (" own=pid:MB/n ..."). A pooled BO (lnl-0069) handed to another file moves to the new pid.
+edit("xe_bo_types.h", [("\t/** @flags: flags for this buffer object */\n\tu32 flags;\n",
+    "\t/** @flags: flags for this buffer object */\n\tu32 flags;\n\tint nmx_pid;\t/* lnl-0097: pid of the creating ioctl, 0 kernel */\n", 1)])
+edit("xe_bo.c", [
+    ("\t{ extern void nmx_ev(char, u32, u64, u64); nmx_ev('F', bo->flags, bo->size, 0); }\n",
+     "\t{ extern void nmx_ev(char, u32, u64, u64); extern void nmx_own_add(int, s64); nmx_ev('F', bo->flags, bo->size, (u64)bo->nmx_pid);\n"
+     "\t  if (bo->nmx_pid) nmx_own_add(bo->nmx_pid, -(s64)bo->size); }\t/* lnl-0097 */\n", 1),
+    ("\terr = drm_gem_handle_create(file, &bo->ttm.base, &handle);\n\tif (err)\n\t\tgoto out_bulk;\n\n\targs->handle = handle;\n",
+     "\terr = drm_gem_handle_create(file, &bo->ttm.base, &handle);\n\tif (err)\n\t\tgoto out_bulk;\n\n\targs->handle = handle;\n"
+     "\t{\t/* lnl-0097 */\n"
+     "\t\textern void nmx_ev(char, u32, u64, u64); extern void nmx_own_add(int, s64); extern int proc_selfpid(void);\n"
+     "\t\tint pid = proc_selfpid();\n"
+     "\t\tif (pid > 0 && bo->nmx_pid != pid) {\n"
+     "\t\t\tif (bo->nmx_pid)\n\t\t\t\tnmx_own_add(bo->nmx_pid, -(s64)bo->size);\n"
+     "\t\t\tbo->nmx_pid = pid;\n\t\t\tnmx_own_add(pid, (s64)bo->size);\n\t\t}\n"
+     "\t\tnmx_ev('C', handle, bo->size, (u64)pid);\n"
+     "\t}\n", 1),
+])
+print("BO owner pid + per-pid live bytes (lnl-0097) applied")

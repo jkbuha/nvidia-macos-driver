@@ -220,6 +220,77 @@ static u64 nmx_ev_burst_locked(u64 from, u64 to)
 	return b;
 }
 
+/*
+ * lnl-0097: live user-BO bytes per creating pid (fork_xe.py: xe_gem_create_ioctl adds, xe_ttm_bo_destroy subtracts).
+ * 64 slots; a slot frees itself when its pid holds nothing. Full table: the add is counted in nmx_own_lost.
+ */
+struct nmx_own { int pid; u32 n; s64 bytes; };
+#define NMX_OWN_N 64
+static struct nmx_own nmx_own_tab[NMX_OWN_N];
+static DEFINE_SPINLOCK(nmx_own_lock);
+static u64 nmx_own_lost;
+
+void nmx_own_add(int pid, s64 delta)
+{
+	unsigned long fl;
+	int i, freei = -1;
+
+	spin_lock_irqsave(&nmx_own_lock, fl);
+	for (i = 0; i < NMX_OWN_N; i++) {
+		if (nmx_own_tab[i].pid == pid)
+			break;
+		if (freei < 0 && nmx_own_tab[i].pid == 0)
+			freei = i;
+	}
+	if (i == NMX_OWN_N && delta > 0 && freei >= 0) {
+		i = freei;
+		nmx_own_tab[i].pid = pid;
+		nmx_own_tab[i].n = 0;
+		nmx_own_tab[i].bytes = 0;
+	}
+	if (i < NMX_OWN_N) {
+		nmx_own_tab[i].bytes += delta;
+		nmx_own_tab[i].n += delta > 0 ? 1 : -1;
+		if (nmx_own_tab[i].n == 0 && nmx_own_tab[i].bytes == 0)
+			nmx_own_tab[i].pid = 0;
+	} else {
+		nmx_own_lost++;
+	}
+	spin_unlock_irqrestore(&nmx_own_lock, fl);
+}
+
+/* the 8 largest holders, " own=pid:MB/n,... +rest MB lost=k" */
+static int nmx_own_fmt(char *buf, unsigned len)
+{
+	struct nmx_own t[NMX_OWN_N];
+	unsigned long fl;
+	unsigned n = 0;
+	s64 rest = 0;
+	int i, j;
+	u64 lost;
+
+	spin_lock_irqsave(&nmx_own_lock, fl);
+	memcpy(t, nmx_own_tab, sizeof(t));
+	lost = nmx_own_lost;
+	spin_unlock_irqrestore(&nmx_own_lock, fl);
+	for (i = 0; i < NMX_OWN_N; i++)	/* selection sort by bytes, largest first */
+		for (j = i + 1; j < NMX_OWN_N; j++)
+			if (t[j].pid && (!t[i].pid || t[j].bytes > t[i].bytes)) {
+				struct nmx_own x = t[i]; t[i] = t[j]; t[j] = x;
+			}
+	n += snprintf(buf + n, len - n, " own=");
+	for (i = 0; i < NMX_OWN_N && t[i].pid && n < len; i++) {
+		if (i < 8)
+			n += snprintf(buf + n, len - n, "%s%d:%lld/%u", i ? "," : "", t[i].pid,
+				      (long long)(t[i].bytes >> 20), t[i].n);
+		else
+			rest += t[i].bytes;
+	}
+	if (n < len)
+		n += snprintf(buf + n, len - n, " +%lldM lost=%llu", (long long)(rest >> 20), (unsigned long long)lost);
+	return (int)(n < len ? n : len);
+}
+
 /* the kick's thread call: every pending event to a burst slot */
 static void nmx_ev_burst_now(void)
 {
@@ -432,6 +503,8 @@ static int nmx_xe_irq_src(char *buf, unsigned len)
 		extern u64 nmx_uclose_waits, nmx_uclose_kept, nmx_uclose_max_us;
 		P(" uclose=%llu/%llu/%llu", (unsigned long long)nmx_uclose_waits, (unsigned long long)nmx_uclose_kept,
 		  (unsigned long long)nmx_uclose_max_us);
+		if (n < len)
+			n += nmx_own_fmt(buf + n, len - n);	/* lnl-0097 */
 		/* lnl-0096: bursts written / KiB written to nmx-evburst.txt */
 		P(" bst=%llu/%lluK", (unsigned long long)nmx_burst_n, (unsigned long long)(nmx_burst_bytes >> 10));
 	}
