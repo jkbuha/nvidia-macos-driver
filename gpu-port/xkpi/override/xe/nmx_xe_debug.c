@@ -179,34 +179,44 @@ extern uint64_t mach_absolute_time(void);
 void nmx_ev(char type, u32 a, u64 b, u64 c);
 /*
  * lnl-0095: no event is lost to a burst any more. When more events are pending than fit in a 250 ms slot, the older
- * ones go to /Users/Shared/nmx-evburst.txt (64 slots of 256 KiB, slot = burst number mod 64, "#b=<n> cal=<s> seq=<first>-<last>"
- * then one event per line as in nmx-evlog.txt) and the evlog slot says "skipped <k> -> burst <n>". Every 1024 pending
+ * ones go to /Users/Shared/nmx-evburst.txt and the evlog slot says "skipped <k> -> burst <n>". Every 1024 pending
  * events also kick a burst write at once (nmx_ev_kick_hook, a thread call in xnu/nmx_pci.cpp), so a burst that ends in
  * a freeze is on disk up to its last ~1000 events instead of losing the final 250 ms.
+ * lnl-0096: normal use overflows a slot too (190-780 events, ~1.3 bursts/s), and 0095 wrote every burst as a full
+ * space-padded 256 KiB slot (~330 KB/s of synced writes for ~15 KB of events each). Bursts are now packed back to back
+ * in an 8 MiB ring, only the bytes used: "#b=<n> cal=<s.ms> up=<ms> seq=<first>-<last>", one event per line as in
+ * nmx-evlog.txt, then "#e=<n>". Wrapping overwrites the oldest; a burst cut by a wrap has no header and is skipped by
+ * reading header to "#e". The file is copied to .prev/.prev2 at boot (xnu/nmx_flight.cpp, per path since 0096).
  */
 extern void (*nmx_ev_kick_hook)(void);	/* xnu/nmx_pci.cpp */
 static int nmx_ev_dump_busy;
-static u64 nmx_burst_n;
-#define NMX_BURST_SLOT (256u * 1024u)
-#define NMX_BURST_SLOTS 64u
-static char nmx_burst_buf[NMX_BURST_SLOT];
+static u64 nmx_burst_n, nmx_burst_off, nmx_burst_bytes;
+#define NMX_BURST_BUF (256u * 1024u)	/* NMX_EV_N events always fit (~45 bytes each) */
+#define NMX_BURST_FILE (8ull << 20)
+static char nmx_burst_buf[NMX_BURST_BUF];
 void nmx_file_write_at(const char *path, long long off, const char *buf, size_t len);
 static unsigned nmx_ev_fmt(char *buf, unsigned len, u64 s);
+extern void clock_get_calendar_microtime(unsigned long *secs, unsigned int *microsecs);
 
-/* dump_busy held: events [from, to) to the next burst slot; returns its number */
+/* dump_busy held: events [from, to) appended to the burst ring; returns the burst number */
 static u64 nmx_ev_burst_locked(u64 from, u64 to)
 {
 	u64 b = nmx_burst_n++;
-	unsigned n = (unsigned)snprintf(nmx_burst_buf, NMX_BURST_SLOT, "#b=%llu up=%llu seq=%llu-%llu\n", (unsigned long long)b,
+	unsigned long cs = 0;
+	unsigned int cus = 0;
+	clock_get_calendar_microtime(&cs, &cus);
+	unsigned n = (unsigned)snprintf(nmx_burst_buf, NMX_BURST_BUF, "#b=%llu cal=%lu.%03u up=%llu seq=%llu-%llu\n",
+					(unsigned long long)b, cs, cus / 1000u,
 					(unsigned long long)(mach_absolute_time() / 1000000ull), (unsigned long long)from,
 					(unsigned long long)to);
-	for (u64 s = from; s < to && n + 64 < NMX_BURST_SLOT; s++)
-		n += nmx_ev_fmt(nmx_burst_buf + n, NMX_BURST_SLOT - n, s);
-	while (n < NMX_BURST_SLOT - 1)
-		nmx_burst_buf[n++] = ' ';
-	nmx_burst_buf[NMX_BURST_SLOT - 1] = '\n';
-	nmx_file_write_at("/Users/Shared/nmx-evburst.txt", (long long)(b % NMX_BURST_SLOTS) * NMX_BURST_SLOT, nmx_burst_buf,
-			  NMX_BURST_SLOT);
+	for (u64 s = from; s < to && n + 96 < NMX_BURST_BUF; s++)
+		n += nmx_ev_fmt(nmx_burst_buf + n, NMX_BURST_BUF - n, s);
+	n += (unsigned)snprintf(nmx_burst_buf + n, NMX_BURST_BUF - n, "#e=%llu\n", (unsigned long long)b);
+	if (nmx_burst_off + n > NMX_BURST_FILE)
+		nmx_burst_off = 0;
+	nmx_file_write_at("/Users/Shared/nmx-evburst.txt", (long long)nmx_burst_off, nmx_burst_buf, n);
+	nmx_burst_off += n;
+	nmx_burst_bytes += n;
 	return b;
 }
 
@@ -422,6 +432,8 @@ static int nmx_xe_irq_src(char *buf, unsigned len)
 		extern u64 nmx_uclose_waits, nmx_uclose_kept, nmx_uclose_max_us;
 		P(" uclose=%llu/%llu/%llu", (unsigned long long)nmx_uclose_waits, (unsigned long long)nmx_uclose_kept,
 		  (unsigned long long)nmx_uclose_max_us);
+		/* lnl-0096: bursts written / KiB written to nmx-evburst.txt */
+		P(" bst=%llu/%lluK", (unsigned long long)nmx_burst_n, (unsigned long long)(nmx_burst_bytes >> 10));
 	}
 	{	/* lnl-0094: system memory state, page records freed, slow allocations */
 		extern int nmx_vm_state(char *buf, unsigned len);
