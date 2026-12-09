@@ -333,3 +333,23 @@ extern "C" void nmx_xnu_user_unwire(void *handle, uint64_t t_unpin)
     }
     uw_complete(w, false);
 }
+
+/*
+ * lnl-0094: the system's memory state for the evlog slot header, the heartbeat line and the UDP line, to see whether
+ * memory runs out before a freeze (the 2026-12-09 freezes follow diskutil verify, and need the driver):
+ * " vm=<free pages>/<speculative>/<pageable internal + external>/c<compressed MB>/p<pressure level 1 normal, 2 warn,
+ * 4 critical> fict=-<page records freed> sa=<slow allocations (>100 ms)>/<slowest us>"
+ */
+extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+extern "C" { extern int64_t nmx_pinrec_freed; extern uint64_t nmx_slow_alloc_count, nmx_slow_alloc_max_us; }
+extern "C" int nmx_vm_state(char *buf, unsigned len);
+extern "C" int nmx_vm_state(char *buf, unsigned len)
+{
+    /* lnl-0095: the vm.* / kern.memorystatus sysctls read 0 from these kernel threads in lnl-0094 (dropped; the
+       userspace logger /Users/Shared/vmwatch.py records memory instead) */
+    if (len == 0)
+        return 0;
+    int n = snprintf(buf, len, " fict=-%lld sa=%llu/%llu", (long long)nmx_pinrec_freed,
+                     (unsigned long long)nmx_slow_alloc_count, (unsigned long long)nmx_slow_alloc_max_us);
+    return n < 0 ? 0 : (n >= (int)len ? (int)len - 1 : n);
+}

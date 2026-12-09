@@ -39,6 +39,7 @@ extern "C" { int (*nmx_ptscan_hook)(char *buf, unsigned len) = nullptr; }   /* l
 extern "C" { int (*nmx_tlb_state_hook)(char *buf, unsigned len) = nullptr; int nmx_last_bind_pid = 0; }   /* lnl-0045 */
 extern "C" int nmx_gup_state(char *buf, unsigned len);   /* lnl-0073: bsdcompat/src/nmx_page.c */
 extern "C" int nmx_unwire_state(char *buf, unsigned len);   /* lnl-0074: xnu/nmx_mm.cpp */
+extern "C" int nmx_vm_state(char *buf, unsigned len);   /* lnl-0094: xnu/nmx_mm.cpp */
 extern "C" { extern int (*nmx_dq_state_hook)(char *buf, unsigned int len); }   /* lnl-0055, defined in nmx_page.c */
 extern "C" { int (*nmx_bcs_state_hook)(char *buf, unsigned int len) = nullptr; }   /* lnl-0061, set by xe_migrate_init */
 extern "C" void nmx_file_line(const char *path, const char *text, int fresh);  /* override/src/nmx_fb_bridge.c, lnl-0030 */
@@ -181,6 +182,11 @@ extern "C" { int (*nmx_irq_src_hook)(char *buf, unsigned len) = nullptr; }
 /* lnl-0027: the event log (override/xe/nmx_xe_debug.c) formats its newest entries into buf */
 extern "C" { int (*nmx_ev_dump_hook)(char *buf, unsigned len) = nullptr; }
 extern "C" { int (*nmx_ev_peek_hook)(char *buf, unsigned len, uint64_t *cursor, unsigned max) = nullptr; }   /* lnl-0052 */
+/* lnl-0095: burst writes of the event ring (override/xe/nmx_xe_debug.c), kicked from nmx_ev every 1024 pending events */
+extern "C" { void (*nmx_ev_kick_hook)(void) = nullptr; void (*nmx_ev_burst_hook)(void) = nullptr; }   /* burst hook set by nmx_xe_debug.c */
+static thread_call_t gEvBurstCall;
+static void ev_burst_fn(thread_call_param_t, thread_call_param_t) { if (nmx_ev_burst_hook) nmx_ev_burst_hook(); }
+static void ev_kick(void) { if (gEvBurstCall != nullptr) thread_call_enter(gEvBurstCall); }
 extern "C" { int (*nmx_pwr_hook)(char *buf, unsigned len) = nullptr; }   /* lnl-0054 */
 /* lnl-0054: CPU-side power/thermal for the UDP line, read with rdmsr_carefully (returns non-zero instead of #GP for an
  * MSR this CPU lacks; that MSR is then skipped for the rest of the boot). RAPL energy status counters (32-bit, wrap
@@ -596,6 +602,11 @@ static void ev_writer(thread_call_param_t p0, thread_call_param_t)
             if (qn > 0 && (unsigned)qn < sizeof(qs) && nmx_tlb_state_hook)
                 nmx_tlb_state_hook(qs + qn, sizeof(qs) - (unsigned)qn);   /* lnl-0045 */
         }
+        {   /* lnl-0094: memory state at the end of the header (the tlb hook's length is not in qn) */
+            size_t ql = strnlen(qs, sizeof(qs));
+            if (qn > 0 && ql < sizeof(qs) - 1)
+                (void)nmx_vm_state(qs + ql, (unsigned)(sizeof(qs) - ql));
+        }
         {
             char pl[224];
             for (int k = 0; k < 4 && nmx_preempt_next_line(pl, sizeof(pl)) > 0; k++) {
@@ -681,6 +692,7 @@ static void udp_fire(thread_call_param_t p0, thread_call_param_t)
         if (n > 0 && (unsigned)n < cap && nmx_tlb_state_hook) n += nmx_tlb_state_hook(b + n, cap - (unsigned)n);
         if (n > 0 && (unsigned)n < cap) n += nmx_gup_state(b + n, cap - (unsigned)n);   /* lnl-0073 */
         if (n > 0 && (unsigned)n < cap) n += nmx_unwire_state(b + n, cap - (unsigned)n);   /* lnl-0074 */
+        if (n > 0 && (unsigned)n < cap) n += nmx_vm_state(b + n, cap - (unsigned)n);   /* lnl-0094 */
         if (n > 0 && (unsigned)n < cap - 1) b[n++] = '\n';
         if (n > 0 && (unsigned)n < cap - 8 && nmx_ev_peek_hook) n += nmx_ev_peek_hook(b + n, cap - (unsigned)n, &gUdpCursor, 10);
         if (n > (int)cap) n = (int)cap;
@@ -769,6 +781,8 @@ static void irq_action(OSObject *owner, IOInterruptEventSource *src, int count)
                 uint64_t d;
                 clock_interval_to_deadline(2000, kMillisecondScale, &d);
                 thread_call_enter_delayed(irq->gthb, d);
+                if (gEvBurstCall == nullptr && (gEvBurstCall = thread_call_allocate(ev_burst_fn, nullptr)) != nullptr)
+                    nmx_ev_kick_hook = ev_kick;   /* lnl-0095 */
                 if ((irq->evw = thread_call_allocate(ev_writer, irq)) != nullptr) {   /* lnl-0027 */
                     clock_interval_to_deadline(250, kMillisecondScale, &d);
                     thread_call_enter_delayed(irq->evw, d);

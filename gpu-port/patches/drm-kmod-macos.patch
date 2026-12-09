@@ -157,16 +157,32 @@ index 07171f1..1c123fc 100644
  EXPORT_SYMBOL(drm_kms_helper_connector_hotplug_event);
  
 diff --git a/drivers/gpu/drm/drm_syncobj.c b/drivers/gpu/drm/drm_syncobj.c
-index 8aed5a6..61fff91 100644
+index 8aed5a6..febb5ba 100644
 --- a/drivers/gpu/drm/drm_syncobj.c
 +++ b/drivers/gpu/drm/drm_syncobj.c
-@@ -1221,12 +1221,25 @@ signed long drm_timeout_abs_to_jiffies(int64_t timeout_nsec)
+@@ -1221,12 +1221,41 @@ signed long drm_timeout_abs_to_jiffies(int64_t timeout_nsec)
  		return 0;
  
  	abs_timeout = ns_to_ktime(timeout_nsec);
 -	now = ktime_get();
-+	/* lnl-0090/0092: userspace deadlines are CLOCK_MONOTONIC (calendar - boottime on macOS), not uptime */
-+	now = ns_to_ktime(nmx_user_monotonic_ns());
++	/*
++	 * lnl-0090/0092: userspace deadlines are CLOCK_MONOTONIC (calendar - boottime on macOS), not uptime.
++	 * lnl-0093 (jkbuha): boot-arg nmxwaitclk selects the clock for an A/B of the 9350 hard freezes seen since waits
++	 * started sleeping (lnl-0091): 0 (default) = uptime as before lnl-0090, so ANV's 250 ms waits time out at once
++	 * and spin in userspace; 1 = userspace CLOCK_MONOTONIC, so the waits sleep until signalled.
++	 */
++	{
++		static int nmx_waitclk = -1;
++		if (nmx_waitclk < 0) {
++			extern int PE_parse_boot_argn(const char *, void *, int);
++			unsigned int m_ = 0;
++			PE_parse_boot_argn("nmxwaitclk", &m_, sizeof(m_));
++			nmx_waitclk = m_ ? 1 : 0;
++			printf("lnl-0093: nmxwaitclk=%d (%s)\n", nmx_waitclk,
++			       nmx_waitclk ? "syncobj waits sleep on the userspace clock" : "uptime clock, waits time out at once as before lnl-0090");
++		}
++		now = nmx_waitclk ? ns_to_ktime(nmx_user_monotonic_ns()) : ktime_get();
++	}
  
  	if (!ktime_after(abs_timeout, now))
  		return 0;

@@ -77,7 +77,45 @@ static void account(struct malloc_type *type, int64_t delta)
         __atomic_fetch_add(&type->ks_inuse, (uint64_t)delta, __ATOMIC_RELAXED);
 }
 
+/*
+ * lnl-0094: allocations that take over 100 ms (xnu waiting for free pages) are counted and reported: IOLog for the
+ * first 32 and every 256th ("lnl-0094 slow alloc"), and an evlog 'A' event (a = us, b = size | M_NOWAIT << 63,
+ * c = caller). M_NOWAIT is not honoured here (IOMalloc always waits), so a slow M_NOWAIT allocation is a caller that
+ * Linux would never have let sleep: the likely deadlock site.
+ */
+uint64_t nmx_slow_alloc_count, nmx_slow_alloc_max_us;
+extern void (*nmx_ev_hook)(char type, uint32_t a, uint64_t b, uint64_t c);
+extern uint64_t mach_absolute_time(void);
+extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+void nmx_note_slow_alloc(const char *what, uint64_t t0, size_t size, int nowait, void *ra);
+void nmx_note_slow_alloc(const char *what, uint64_t t0, size_t size, int nowait, void *ra)
+{
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    uint64_t us = ns / 1000;
+    if (us < 100000)
+        return;
+    uint64_t n = __atomic_add_fetch(&nmx_slow_alloc_count, 1, __ATOMIC_RELAXED);
+    if (us > nmx_slow_alloc_max_us)
+        nmx_slow_alloc_max_us = us;
+    if (nmx_ev_hook)
+        nmx_ev_hook('A', (uint32_t)(us > 0xffffffffULL ? 0xffffffffULL : us), (uint64_t)size | ((uint64_t)(nowait != 0) << 63),
+                    (uint64_t)(uintptr_t)ra);
+    if (n <= 32 || n % 256 == 0)
+        printf("lnl-0094 slow alloc: %s %lu bytes%s took %llu us, caller %p (%llu slow)\n", what, (unsigned long)size,
+               nowait ? " M_NOWAIT" : "", (unsigned long long)us, ra, (unsigned long long)n);
+}
+
+static void *malloc_inner(size_t size, struct malloc_type *type, int flags);
 void *malloc(size_t size, struct malloc_type *type, int flags)
+{
+    uint64_t t0 = mach_absolute_time();
+    void *p = malloc_inner(size, type, flags);
+    nmx_note_slow_alloc("malloc", t0, size, (flags & M_NOWAIT) != 0, __builtin_return_address(0));
+    return p;
+}
+
+static void *malloc_inner(size_t size, struct malloc_type *type, int flags)
 {
     if (size == 0)
         size = 1;

@@ -15,6 +15,8 @@
 #include <linux/scatterlist.h>
 #include <linux/dma-mapping.h>
 #include <linux/slab.h>
+#include <linux/dma-resv.h>
+#include <linux/jiffies.h>
 
 #include "xe_hmm.h"
 #include "xe_vm.h"
@@ -88,13 +90,52 @@ static void userptr_unpin(struct sg_table *st)
 			put_page(sg_page(sg));
 }
 
+/*
+ * lnl-0095: a closing VM (process exit or device close) destroys its userptr VMAs with no fence (xe_vm_close_and_put
+ * -> xe_vma_destroy(vma, NULL)): the pins used to be dropped at once, while the VM's page tables still mapped the
+ * pages and the just-killed exec queues could still be running on the GPU. xnu hands an unwired page straight to its
+ * next user, so a late GPU write landed in someone else's memory. On Linux the pages are not pinned, and the MMU
+ * notifier that releases them first waits for the VM's GPU work (vma_userptr_invalidate: dma_resv_wait_timeout on
+ * the VM's reservation, BOOKKEEP). Here the same wait runs before the unpin of a closed VM's userptr, up to 5 s.
+ * Should it time out, the pins are kept for good (pages stay wired: a leak, never a stale write) and it is reported.
+ * evlog 'Y': a = 0 waited / 1 timed out (pins kept) / 2 error, b = wait in us, c = pages.
+ * Freezes of 2026-12-09: userspace stalled ~20-36 s by a live diskutil verify, then on resume a burst of hundreds of
+ * page-table BO frees (a VM teardown) and the Mac stopped dead within 250 ms.
+ */
+extern uint64_t mach_absolute_time(void);
+extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+u64 nmx_uclose_waits, nmx_uclose_kept, nmx_uclose_max_us;
+
 void xe_hmm_userptr_free_sg(struct xe_userptr_vma *uvma)
 {
 	struct xe_userptr *userptr = &uvma->userptr;
+	struct xe_vm *vm = xe_vma_vm(&uvma->vma);
+	bool keep_pins = false;
 
-	xe_assert(xe_vma_vm(&uvma->vma)->xe, userptr->sg);
+	xe_assert(vm->xe, userptr->sg);
+	if (xe_vm_is_closed(vm)) {
+		const uint64_t t0 = mach_absolute_time();
+		long t = dma_resv_wait_timeout(xe_vm_resv(vm), DMA_RESV_USAGE_BOOKKEEP, false, msecs_to_jiffies(5000));
+		uint64_t ns;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		__atomic_add_fetch(&nmx_uclose_waits, 1, __ATOMIC_RELAXED);
+		if (ns / 1000 > nmx_uclose_max_us)
+			nmx_uclose_max_us = ns / 1000;
+		nmx_ev('Y', t > 0 ? 0 : t == 0 ? 1 : 2, ns / 1000, userptr->sg->orig_nents);
+		if (t <= 0) {
+			keep_pins = true;
+			if (__atomic_add_fetch(&nmx_uclose_kept, 1, __ATOMIC_RELAXED) <= 32)
+				printf("lnl-0095: closing VM's userptr (%u pages): GPU still busy after %llu ms (%ld), pins kept\n",
+				       userptr->sg->orig_nents, (unsigned long long)(ns / 1000000), t);
+		} else if (ns > 100000000ULL) {
+			printf("lnl-0095: closing VM's userptr (%u pages) waited %llu ms for the GPU before unpinning\n",
+			       userptr->sg->orig_nents, (unsigned long long)(ns / 1000000));
+		}
+	}
 	xe_hmm_userptr_unmap(uvma);
-	userptr_unpin(userptr->sg);
+	if (!keep_pins)
+		userptr_unpin(userptr->sg);
 	sg_free_table(userptr->sg);
 	userptr->sg = NULL;
 }

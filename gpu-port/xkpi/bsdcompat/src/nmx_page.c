@@ -152,7 +152,10 @@ static struct backing *backing_alloc(int kind, size_t npages, int contiguous, ui
         return NULL;
     bk->kind = kind;
     bk->npages = npages;
+    extern void nmx_note_slow_alloc(const char *what, uint64_t t0, size_t size, int nowait, void *ra);
+    uint64_t t0 = mach_absolute_time();
     bk->kva = nmx_xnu_mem_alloc(npages * PAGE_SIZE, contiguous, max_phys, align, &bk->handle);
+    nmx_note_slow_alloc(contiguous ? "page run" : "page chunk", t0, npages * PAGE_SIZE, 0, __builtin_return_address(0));   /* lnl-0094 */
     if (bk->kva == NULL) {
         free(bk, M_NMXPAGE);
         return NULL;
@@ -400,6 +403,79 @@ struct pin_ref {
     struct pin_ref *next;
 };
 
+/*
+ * lnl-0094: page records for pinned user pages are freed again. Before, nmx_phys_to_page made one fictitious record
+ * per physical page a pin ever touched and kept it for good: 1.56 million records (~445 MB of wired kernel memory)
+ * after 2 h 19 on the 9350, growing for as long as the GPU pinned new pages. Records made by the pin path carry
+ * PG_NMX_PINREC; the pin path takes its wiring on the record under pg_lock (pinrec_get), and when the last pin and
+ * wiring are gone (ref_count back to the record's base 1, no pin entries, no LinuxKPI private data) the record leaves
+ * the registry and is freed (pinrec_put). Lookups that hand out such a record take their wiring under the same lock, so a
+ * record cannot be freed between a lookup and its use by a pin. The PTE scanner now sees a stale GPU mapping of such a
+ * page as "unknown address" (U) instead of "fictitious, unpinned" (P).
+ */
+#define PG_NMX_PINREC 0x4000
+int64_t nmx_pinrec_freed;   /* lnl-0094: records freed so far (heartbeat " fict=<live>/-<freed>") */
+
+static vm_page_t pinrec_get(vm_paddr_t pa)
+{
+    vm_paddr_t pfn = pa >> PAGE_SHIFT;
+    struct backing *bk = NULL;
+    struct reg_entry *e = NULL;
+    for (;;) {
+        lck_spin_lock(pg_lock);
+        struct vm_page *m = reg_find_locked(pfn);
+        if (m == NULL && bk != NULL) {
+            reg_insert_locked(&bk->pages[0], e);
+            __atomic_fetch_add(&nmx_pg_fict, 1, __ATOMIC_RELAXED);
+            m = &bk->pages[0];
+            bk = NULL;
+            e = NULL;
+        }
+        if (m != NULL) {
+            __atomic_fetch_add(&m->ref_count, 1, __ATOMIC_SEQ_CST);   /* the pin's wiring, taken under the lock */
+            lck_spin_unlock(pg_lock);
+            free(bk, M_NMXPAGE);
+            free(e, M_NMXPAGE);
+            return m;
+        }
+        lck_spin_unlock(pg_lock);
+        bk = malloc(sizeof(*bk) + sizeof(struct vm_page), M_NMXPAGE, M_WAITOK | M_ZERO);
+        e = malloc(sizeof(*e), M_NMXPAGE, M_WAITOK);
+        if (bk == NULL || e == NULL) {
+            free(bk, M_NMXPAGE);
+            free(e, M_NMXPAGE);
+            return NULL;
+        }
+        bk->kind = BK_FICTITIOUS;
+        bk->npages = 1;
+        page_record_init(&bk->pages[0], bk, pfn << PAGE_SHIFT, NULL);
+        bk->pages[0].flags = PG_FICTITIOUS | PG_NMX_PINREC;
+        bk->pages[0].ref_count = 1;
+    }
+}
+
+/* drops one wiring of a page; a pin-made record with nothing left on it is freed */
+static void pinrec_put(vm_page_t m)
+{
+    struct reg_entry *e = NULL;
+    lck_spin_lock(pg_lock);
+    u_int ref = __atomic_sub_fetch(&m->ref_count, 1, __ATOMIC_SEQ_CST);
+    if ((m->flags & PG_NMX_PINREC) && ref == 1 && m->nmx_pins == NULL && m->nmx_lkpi == NULL) {
+        e = reg_remove_locked(m->phys_addr >> PAGE_SHIFT);
+        if (e != NULL && e->m != m) {   /* not this record's entry: put it back, keep the record */
+            reg_insert_locked(e->m, e);
+            e = NULL;
+        }
+    }
+    lck_spin_unlock(pg_lock);
+    if (e != NULL) {
+        __atomic_fetch_sub(&nmx_pg_fict, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nmx_pinrec_freed, 1, __ATOMIC_RELAXED);
+        free(e, M_NMXPAGE);
+        free(m->nmx_alloc, M_NMXPAGE);   /* the backing holding the record */
+    }
+}
+
 static void pin_put(struct user_pin *pin)
 {
     if (__atomic_sub_fetch(&pin->remaining, 1, __ATOMIC_SEQ_CST) == 0) {
@@ -528,17 +604,15 @@ int nmx_user_pages_pin_info(void *mm, uintptr_t start, int npages, int write, vm
     if (err != 0)
         goto fail;
     for (i = 0; i < npages; i++) {
-        pages[i] = nmx_phys_to_page(phys[i]);
+        pages[i] = pinrec_get(phys[i]);   /* lnl-0094: takes the page's wiring */
         if (pages[i] == NULL) {
-            /* no record could be made: give back the pins already placed, then the wiring */
-            pin->remaining = (u_int)i + 1;
-            pin->npages = 0;   /* lnl-0019: balance pin_put's counter update */
-            __atomic_fetch_add(&nmx_pin_live, 1, __ATOMIC_RELAXED);
+            /* no record could be made: drop the wirings taken so far (no pin entries were placed yet), then xnu's */
             for (int k = 0; k < i; k++) {
-                __atomic_sub_fetch(&pages[k]->ref_count, 1, __ATOMIC_SEQ_CST);
-                pin_put(page_pop_pin(pages[k]));
+                pinrec_put(pages[k]);
+                pages[k] = NULL;
             }
-            pin_put(pin);
+            nmx_xnu_user_unwire(pin->handle, 0);
+            free(pin, M_NMXPAGE);
             pin = NULL;
             for (int k = i; k < npages; k++)
                 free(refs[k], M_NMXPAGE);
@@ -605,6 +679,7 @@ int nmx_user_pages_pin_info(void *mm, uintptr_t start, int npages, int write, vm
                 nmx_xnu_user_unwire(pin->handle, 0);
                 for (i = 0; i < npages; i++) {
                     free(refs[i], M_NMXPAGE);
+                    pinrec_put(pages[i]);   /* lnl-0094 */
                     pages[i] = NULL;
                 }
                 free(refs, M_NMXPAGE);
@@ -623,6 +698,7 @@ int nmx_user_pages_pin_info(void *mm, uintptr_t start, int npages, int write, vm
             nmx_xnu_user_unwire(pin->handle, 0);
             for (i = 0; i < npages; i++) {
                 free(refs[i], M_NMXPAGE);
+                pinrec_put(pages[i]);   /* lnl-0094 */
                 pages[i] = NULL;
             }
             free(refs, M_NMXPAGE);
@@ -641,8 +717,7 @@ int nmx_user_pages_pin_info(void *mm, uintptr_t start, int npages, int write, vm
         lck_spin_lock(pg_lock);
         refs[i]->next = pages[i]->nmx_pins;
         pages[i]->nmx_pins = refs[i];
-        lck_spin_unlock(pg_lock);
-        vm_page_wire(pages[i]);
+        lck_spin_unlock(pg_lock);   /* lnl-0094: the wiring was taken by pinrec_get */
     }
     free(refs, M_NMXPAGE);
     free(phys, M_NMXPAGE);
@@ -667,6 +742,10 @@ bool vm_page_unwire_noq(vm_page_t m)
                 pin->t_first_put = mach_absolute_time();   /* lnl-0074 */
             pin_put(pin);
         }
+    }
+    if (m->flags & PG_NMX_PINREC) {   /* lnl-0094: a pin-made record: dropped (and freed when idle) under pg_lock */
+        pinrec_put(m);
+        return false;
     }
     return __atomic_sub_fetch(&m->ref_count, 1, __ATOMIC_SEQ_CST) == 0 && m->object == NULL;
 }
