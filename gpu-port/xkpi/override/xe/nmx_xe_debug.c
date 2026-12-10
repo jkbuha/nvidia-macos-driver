@@ -488,7 +488,7 @@ static int nmx_xe_irq_src(char *buf, unsigned len)
 		extern uint32_t nmx_uaf_off;
 		P(" q=%u uaf=%llu", nmx_q_count, nmx_uaf_count);
 		{	extern uint64_t nmx_pg_trim_chunks, nmx_pg_trim_passes;	/* lnl-0100: chunks returned / trim passes */
-			P(" pgtrim=%lluM/%llu", nmx_pg_trim_chunks * 2, nmx_pg_trim_passes); }
+			{ extern unsigned int nmx_pg_nchunks; P(" pgtrim=%lluM/%llu ch=%u", nmx_pg_trim_chunks * 2, nmx_pg_trim_passes, nmx_pg_nchunks); } }
 		extern uint64_t nmx_df_count, nmx_df_pa, nmx_df_ra0, nmx_df_ra1;
 		extern uint32_t nmx_df_kind;
 		P(" df=%llu", nmx_df_count);

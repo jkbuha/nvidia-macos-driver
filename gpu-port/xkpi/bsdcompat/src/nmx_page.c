@@ -42,6 +42,7 @@ struct backing {
     size_t npages;
     u_int live;                            /* pages handed out and not yet freed */
     u_int nfree;                           /* lnl-0100: BK_CHUNK pages on the free list (not handed out, not quarantined) */
+    TAILQ_HEAD(, vm_page) fq;              /* lnl-0101: this chunk's free pages (through plinks.q) */
     struct backing *next;                  /* chunk list */
     struct vm_page pages[];                /* BK_CHUNK / BK_RUN: one record per page */
 };
@@ -55,11 +56,17 @@ struct reg_entry {
 static struct reg_entry **reg_table;
 static lck_spin_t *pg_lock;               /* registry, chunk list and free list */
 static struct backing *chunks;
-/* free single pages; lnl-0100: a TAILQ through plinks.q (was an SLIST through plinks.s.ss) so a whole chunk's pages
- * can be unlinked in O(1) each when the chunk goes back to the system. The quarantine FIFO still links through
- * plinks.s.ss; a page is on one list or the other, never both. */
-static TAILQ_HEAD(, vm_page) free_q = TAILQ_HEAD_INITIALIZER(free_q);
-static u_int free_count;
+/* free single pages. lnl-0100: a TAILQ through plinks.q; the quarantine FIFO still links through plinks.s.ss, and a
+ * page is on one list or the other, never both.
+ * lnl-0101: one free list per chunk (backing.fq) instead of one global list. The global LIFO handed out the most
+ * recently freed page wherever it was, so live pages ended up spread over every chunk: on the 9350 ~300 MB of free
+ * pages sat in chunks that each still held a few live pages, and none could be returned (lnl-0100 only returns a
+ * chunk whose 512 pages are all free). Pages now come from one chunk at a time (cur_chunk), and when it runs out the
+ * next is the FULLEST chunk that still has a free page. Mostly-free chunks are taken last, so they drain to empty and
+ * the trim can return them. */
+static u_int free_count;                  /* free pages over all chunks */
+static struct backing *cur_chunk;         /* lnl-0101: the chunk single pages come from (pg_lock) */
+u_int nmx_pg_nchunks;                     /* lnl-0101: BK_CHUNK chunks held, for the heartbeat */
 /* lnl-0100: chunk trim (pg_trim_run, below) */
 typedef struct thread_call *nmx_thread_call_t;
 extern nmx_thread_call_t thread_call_allocate(void (*func)(void *, void *), void *param0);
@@ -262,10 +269,29 @@ static void q_release_locked(void)
                     break;
                 }
         }
-        TAILQ_INSERT_HEAD(&free_q, m, plinks.q);
+        struct backing *b = m->nmx_alloc;
+        TAILQ_INSERT_HEAD(&b->fq, m, plinks.q);
         free_count++;
-        ((struct backing *)m->nmx_alloc)->nfree++;
+        b->nfree++;
     }
+}
+
+/* lnl-0101, pg_lock held: the fullest chunk with at least PICK_MIN free pages, else the fullest with any, else NULL.
+ * O(chunks), run only when the current chunk runs dry; PICK_MIN keeps that to at most once per PICK_MIN pages while
+ * chunks with a page or two free remain (they still fill up once nothing roomier is left). */
+#define PICK_MIN 32
+static struct backing *pick_chunk_locked(void)
+{
+    struct backing *best = NULL, *any = NULL;
+    for (struct backing *b = chunks; b; b = b->next) {
+        if (b->kind != BK_CHUNK || b->nfree == 0)
+            continue;
+        if (b->nfree >= PICK_MIN && (best == NULL || b->nfree < best->nfree))
+            best = b;
+        if (any == NULL || b->nfree < any->nfree)
+            any = b;
+    }
+    return best ? best : any;
 }
 
 static struct vm_page *single_alloc(void)
@@ -273,12 +299,15 @@ static struct vm_page *single_alloc(void)
     for (;;) {
         lck_spin_lock(pg_lock);
         q_release_locked();
-        struct vm_page *m = TAILQ_FIRST(&free_q);
+        struct backing *b = cur_chunk;
+        if (b == NULL || b->nfree == 0)
+            b = cur_chunk = pick_chunk_locked();
+        struct vm_page *m = b ? TAILQ_FIRST(&b->fq) : NULL;
         if (m) {
-            TAILQ_REMOVE(&free_q, m, plinks.q);
+            TAILQ_REMOVE(&b->fq, m, plinks.q);
             free_count--;
-            ((struct backing *)m->nmx_alloc)->nfree--;
-            ((struct backing *)m->nmx_alloc)->live++;
+            b->nfree--;
+            b->live++;
             pages_live++;
             lck_spin_unlock(pg_lock);
             m->plinks.s.ss.sle_next = NULL;
@@ -292,11 +321,15 @@ static struct vm_page *single_alloc(void)
         lck_spin_lock(pg_lock);
         bk->next = chunks;
         chunks = bk;
+        TAILQ_INIT(&bk->fq);
         for (size_t i = 0; i < bk->npages; i++) {
-            TAILQ_INSERT_HEAD(&free_q, &bk->pages[i], plinks.q);
+            TAILQ_INSERT_TAIL(&bk->fq, &bk->pages[i], plinks.q);   /* lnl-0101: hand out in address order */
             free_count++;
         }
         bk->nfree = (u_int)bk->npages;
+        nmx_pg_nchunks++;
+        if (cur_chunk == NULL || cur_chunk->nfree == 0)
+            cur_chunk = bk;
         lck_spin_unlock(pg_lock);
     }
 }
@@ -386,10 +419,12 @@ static void pg_trim_run(void *p0, void *p1)
             break;
         if (bk->kind == BK_CHUNK && bk->live == 0 && bk->nfree == bk->npages) {
             *pp = bk->next;
-            for (size_t i = 0; i < bk->npages; i++)
-                TAILQ_REMOVE(&free_q, &bk->pages[i], plinks.q);
+            TAILQ_INIT(&bk->fq);           /* lnl-0101: every page on it belongs to this chunk */
             free_count -= (u_int)bk->npages;
             bk->nfree = 0;
+            if (cur_chunk == bk)
+                cur_chunk = NULL;
+            nmx_pg_nchunks--;
             bk->next = rel;
             rel = bk;
             nrel++;
