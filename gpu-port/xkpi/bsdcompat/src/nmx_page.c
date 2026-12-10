@@ -41,6 +41,7 @@ struct backing {
     void *kva;
     size_t npages;
     u_int live;                            /* pages handed out and not yet freed */
+    u_int nfree;                           /* lnl-0100: BK_CHUNK pages on the free list (not handed out, not quarantined) */
     struct backing *next;                  /* chunk list */
     struct vm_page pages[];                /* BK_CHUNK / BK_RUN: one record per page */
 };
@@ -54,8 +55,25 @@ struct reg_entry {
 static struct reg_entry **reg_table;
 static lck_spin_t *pg_lock;               /* registry, chunk list and free list */
 static struct backing *chunks;
-static struct vm_page *free_pages;         /* free single pages, linked through plinks.s.ss */
+/* free single pages; lnl-0100: a TAILQ through plinks.q (was an SLIST through plinks.s.ss) so a whole chunk's pages
+ * can be unlinked in O(1) each when the chunk goes back to the system. The quarantine FIFO still links through
+ * plinks.s.ss; a page is on one list or the other, never both. */
+static TAILQ_HEAD(, vm_page) free_q = TAILQ_HEAD_INITIALIZER(free_q);
 static u_int free_count;
+/* lnl-0100: chunk trim (pg_trim_run, below) */
+typedef struct thread_call *nmx_thread_call_t;
+extern nmx_thread_call_t thread_call_allocate(void (*func)(void *, void *), void *param0);
+extern int thread_call_enter_delayed(nmx_thread_call_t call, uint64_t deadline);
+extern int thread_call_cancel(nmx_thread_call_t call);
+extern void IOSleep(unsigned int milliseconds);
+extern int thread_call_free(nmx_thread_call_t call);
+extern void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
+#define NMX_PG_TRIM_BATCH 32               /* chunks (64 MB) released per pass; the next pass follows 50 ms later */
+static nmx_thread_call_t pg_trim_tc;
+static int pg_trim_armed;                  /* under pg_lock */
+static u_int pg_keep;                      /* free pages kept as a reserve; 0 = never trim */
+uint64_t nmx_pg_trim_chunks, nmx_pg_trim_passes;   /* for the heartbeat */
+static void pg_trim_run(void *p0, void *p1);
 static void q_poison(void *kva);
 static struct vm_page *q_head, *q_tail;
 extern u_int nmx_q_count;
@@ -107,6 +125,16 @@ int nmx_page_init(void)
 {
     pg_lock = lck_spin_alloc_init(nmx_lck_grp, LCK_ATTR_NULL);
     reg_table = malloc(sizeof(*reg_table) * REG_BUCKETS, M_NMXPAGE, M_WAITOK | M_ZERO);
+    {   /* lnl-0100 */
+        extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+        int mb = 64;
+        (void)PE_parse_boot_argn("nmxpgkeep", &mb, sizeof(mb));
+        pg_keep = mb > 0 ? (u_int)mb * 256u : 0;   /* 256 pages per MB */
+        if (pg_keep)
+            pg_trim_tc = thread_call_allocate(pg_trim_run, NULL);
+        printf("NullMoth xkpi: page pool returns free 2 MB chunks above a %d MB reserve%s\n", mb > 0 ? mb : 0,
+               pg_keep ? "" : " (off: nmxpgkeep=0)");
+    }
     return (pg_lock && reg_table) ? 0 : ENOMEM;
 }
 
@@ -234,9 +262,9 @@ static void q_release_locked(void)
                     break;
                 }
         }
-        m->plinks.s.ss.sle_next = free_pages;
-        free_pages = m;
+        TAILQ_INSERT_HEAD(&free_q, m, plinks.q);
         free_count++;
+        ((struct backing *)m->nmx_alloc)->nfree++;
     }
 }
 
@@ -245,10 +273,11 @@ static struct vm_page *single_alloc(void)
     for (;;) {
         lck_spin_lock(pg_lock);
         q_release_locked();
-        struct vm_page *m = free_pages;
+        struct vm_page *m = TAILQ_FIRST(&free_q);
         if (m) {
-            free_pages = (struct vm_page *)(uintptr_t)m->plinks.s.ss.sle_next;
+            TAILQ_REMOVE(&free_q, m, plinks.q);
             free_count--;
+            ((struct backing *)m->nmx_alloc)->nfree--;
             ((struct backing *)m->nmx_alloc)->live++;
             pages_live++;
             lck_spin_unlock(pg_lock);
@@ -264,10 +293,10 @@ static struct vm_page *single_alloc(void)
         bk->next = chunks;
         chunks = bk;
         for (size_t i = 0; i < bk->npages; i++) {
-            bk->pages[i].plinks.s.ss.sle_next = free_pages;
-            free_pages = &bk->pages[i];
+            TAILQ_INSERT_HEAD(&free_q, &bk->pages[i], plinks.q);
             free_count++;
         }
+        bk->nfree = (u_int)bk->npages;
         lck_spin_unlock(pg_lock);
     }
 }
@@ -317,6 +346,73 @@ vm_page_t vm_page_alloc_noobj_contig(int req, u_long npages, vm_paddr_t low, vm_
 uint64_t nmx_df_count, nmx_df_pa, nmx_df_ra0, nmx_df_ra1;
 uint32_t nmx_df_kind;
 
+/*
+ * lnl-0100: give fully free 2 MB chunks back to the system. Until now a chunk was only released at unload, so every
+ * burst of GPU allocations (mediaanalysisd took 1.15 GB in a few seconds on 2026-12-09) left its pages wired in the
+ * free list for the rest of the boot: 1.9 GB free-but-wired the morning after. A freed pool page now schedules
+ * pg_trim_run (a thread call, may block) once the quarantine has had time to expire; it moves expired quarantine
+ * pages to the free list in batches of 64 (lock dropped between batches: the poison check reads each page), then
+ * unlinks chunks whose 512 pages are all on the free list, keeping a reserve of pg_keep free pages, and releases them
+ * outside the lock. The 2 s quarantine and its poison check are unchanged: a page is only ever returned after it.
+ * Boot argument nmxpgkeep=<MB> sets the reserve (default 64); nmxpgkeep=0 turns trimming off (lnl-0099 behaviour).
+ */
+
+static void pg_trim_arm_ms(uint32_t ms)
+{
+    uint64_t dl;
+    clock_interval_to_deadline(ms, 1000000, &dl);   /* ms in ns */
+    thread_call_enter_delayed(pg_trim_tc, dl);
+}
+
+static void pg_trim_run(void *p0, void *p1)
+{
+    (void)p0; (void)p1;
+    for (int i = 0; i < 65536; i++) {      /* expired quarantine -> free list, 64 pages per lock hold */
+        lck_spin_lock(pg_lock);
+        u_int before = nmx_q_count;
+        q_release_locked();
+        u_int after = nmx_q_count;
+        lck_spin_unlock(pg_lock);
+        if (after == before)
+            break;
+    }
+    struct backing *rel = NULL;
+    u_int nrel = 0;
+    lck_spin_lock(pg_lock);
+    pg_trim_armed = 0;
+    for (struct backing **pp = &chunks; *pp && nrel < NMX_PG_TRIM_BATCH; ) {
+        struct backing *bk = *pp;
+        if (free_count < pg_keep + bk->npages)
+            break;
+        if (bk->kind == BK_CHUNK && bk->live == 0 && bk->nfree == bk->npages) {
+            *pp = bk->next;
+            for (size_t i = 0; i < bk->npages; i++)
+                TAILQ_REMOVE(&free_q, &bk->pages[i], plinks.q);
+            free_count -= (u_int)bk->npages;
+            bk->nfree = 0;
+            bk->next = rel;
+            rel = bk;
+            nrel++;
+        } else {
+            pp = &bk->next;
+        }
+    }
+    /* more to do: a full batch went (there may be more free chunks), or pages are still waiting in the quarantine */
+    int again = (nrel == NMX_PG_TRIM_BATCH || (nmx_q_count > 0 && free_count + nmx_q_count >= pg_keep + CHUNK_PAGES));
+    if (again)
+        pg_trim_armed = 1;
+    lck_spin_unlock(pg_lock);
+    while (rel) {
+        struct backing *n = rel->next;
+        backing_release(rel);
+        rel = n;
+    }
+    __atomic_fetch_add(&nmx_pg_trim_chunks, nrel, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&nmx_pg_trim_passes, 1, __ATOMIC_RELAXED);
+    if (again)
+        pg_trim_arm_ms(nrel == NMX_PG_TRIM_BATCH ? 50 : 2500);
+}
+
 /* returns one page to its backing; the backing is released when its last page comes back */
 void vm_page_free(vm_page_t m)
 {
@@ -355,7 +451,14 @@ void vm_page_free(vm_page_t m)
             q_head = m;
         q_tail = m;
         nmx_q_count++;
+        int arm = 0;       /* lnl-0100: a trim once the quarantine has expired, if a chunk's worth is above the reserve */
+        if (pg_keep && pg_trim_tc && !pg_trim_armed && free_count + nmx_q_count >= pg_keep + CHUNK_PAGES) {
+            pg_trim_armed = 1;
+            arm = 1;
+        }
         lck_spin_unlock(pg_lock);
+        if (arm)
+            pg_trim_arm_ms(2500);
         return;
     }
     int last = bk->live == 0;
@@ -1182,6 +1285,17 @@ void nmx_page_fini(void)
 {
     if (pg_lock == NULL)
         return;
+    if (pg_trim_tc) {      /* lnl-0100 */
+        pg_keep = 0;
+        /* thread_call_cancel_wait is not exported to kexts: cancel, then free once no invocation is running */
+        for (int i = 0; i < 500; i++) {
+            thread_call_cancel(pg_trim_tc);
+            if (thread_call_free(pg_trim_tc))
+                break;
+            IOSleep(10);
+        }
+        pg_trim_tc = NULL;
+    }
     if (pages_live)
         printf("NullMoth xkpi: %llu page(s) still held at unload\n", (unsigned long long)pages_live);
     /* fully free chunks go back; a chunk with pages still held is leaked deliberately rather than freed under them */
